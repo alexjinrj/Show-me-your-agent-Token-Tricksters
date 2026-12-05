@@ -17,6 +17,9 @@ from api.schemas import (
     RunSpec,
     SessionCreateRequest,
 )
+from domain.serialization import canonical_data
+from domain.simulation.engine import validate_definition_override
+from domain.simulation.levers import simulation_levers
 from domain.simulation.models import ScenarioEvent, SimulationRunResult, SimulationSession
 from domain.simulation.scenarios import (
     expedited_supplier_delivery,
@@ -94,6 +97,8 @@ def add_event(
 ) -> dict[str, Any]:
     try:
         scenario_event = event.to_scenario_event()
+        if scenario_event.event_type in {"activity_duration_changed", "process_parameter_changed"}:
+            validate_definition_override(context.process_catalog, scenario_event)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
@@ -141,6 +146,13 @@ def fork_session(
 # ---------------------------------------------------------------------------
 
 
+@simulation_router.get("/v1/simulation/levers")
+def get_simulation_levers(context: ContextDependency) -> dict[str, Any]:
+    """Every parameter a scenario can change, with its current value in the base snapshot."""
+
+    return dict(canonical_data(simulation_levers(context.base_snapshot(), context.process_catalog)))
+
+
 @simulation_router.post("/sessions/{session_id}/run")
 def run_session(
     session_id: str,
@@ -167,6 +179,10 @@ def run_session(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     payload = result.model_dump(mode="python")
     payload["actual_state_unchanged"] = unchanged
+    if not request.include_trace:
+        payload.pop("event_trace", None)
+        payload.pop("checkpoints", None)
+        payload.pop("accounting_impacts", None)
     return payload
 
 
@@ -186,23 +202,43 @@ def compare(
 
     # Step 2: Execute both detached simulation runs and compute deterministic metric deltas.
     try:
-        baseline, _ = _run_spec(context, request.baseline)
-        alternative, _ = _run_spec(context, request.alternative)
+        baseline, baseline_unchanged = _run_spec(context, request.baseline)
+        alternative, alternative_unchanged = _run_spec(context, request.alternative)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     comparison = context.simulations.compare_runs(baseline, alternative)
 
     # Step 3: Return both run summaries alongside their structured metric comparison.
+    baseline_payload: dict[str, Any] = {
+        "simulation_run_id": baseline.simulation_run_id,
+        "result_hash": baseline.result_hash,
+        "summary_metrics": baseline.summary_metrics.model_dump(mode="python"),
+        "node_timeline": [entry.model_dump(mode="python") for entry in baseline.node_timeline],
+        "actual_state_unchanged": baseline_unchanged,
+    }
+    alternative_payload: dict[str, Any] = {
+        "simulation_run_id": alternative.simulation_run_id,
+        "result_hash": alternative.result_hash,
+        "summary_metrics": alternative.summary_metrics.model_dump(mode="python"),
+        "node_timeline": [entry.model_dump(mode="python") for entry in alternative.node_timeline],
+        "actual_state_unchanged": alternative_unchanged,
+    }
+    if request.include_trace:
+        baseline_payload["event_trace"] = [
+            event.model_dump(mode="python") for event in baseline.event_trace
+        ]
+        baseline_payload["accounting_impacts"] = [
+            impact.model_dump(mode="python") for impact in baseline.accounting_impacts
+        ]
+        alternative_payload["event_trace"] = [
+            event.model_dump(mode="python") for event in alternative.event_trace
+        ]
+        alternative_payload["accounting_impacts"] = [
+            impact.model_dump(mode="python") for impact in alternative.accounting_impacts
+        ]
+
     return {
-        "baseline": {
-            "simulation_run_id": baseline.simulation_run_id,
-            "result_hash": baseline.result_hash,
-            "summary_metrics": baseline.summary_metrics.model_dump(mode="python"),
-        },
-        "alternative": {
-            "simulation_run_id": alternative.simulation_run_id,
-            "result_hash": alternative.result_hash,
-            "summary_metrics": alternative.summary_metrics.model_dump(mode="python"),
-        },
+        "baseline": baseline_payload,
+        "alternative": alternative_payload,
         "comparison": comparison,
     }

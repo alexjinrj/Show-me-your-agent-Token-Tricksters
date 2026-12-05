@@ -62,7 +62,9 @@ Rules that keep this true:
 | Order value, backlog, overdue, fulfilment rate | `domain/analytics/metrics.sales_summary` | Dashboard headline, `inspect_snapshot` |
 | Reorder candidates / stock risk | `domain/analytics/metrics.inventory_risk` | Dashboard, `inspect_snapshot` |
 | Queues, blocked orders, drain hours, resource load | `domain/analytics/operation_model.OperationModel` | Process Model tab, `inspect_snapshot`, the 4 `process_*`/`resource_pools`/`stock_positions` AI datasets |
-| Simulation deltas | `domain/simulation/engine.run_simulation` | Scenario Lab, `run_what_if_simulation` |
+| Why a step is stuck (ranked causes) | `domain/analytics/diagnosis.diagnose` | `diagnose_bottleneck` |
+| What a scenario can change, current values | `domain/simulation/levers.simulation_levers` | `GET /api/v1/simulation/levers`, `list_simulation_levers` |
+| Simulation deltas | `domain/simulation/engine.run_simulation` | Operations What-if, `run_what_if_simulation` |
 
 If the assistant and the UI ever disagree on a number, the bug is in one of these modules,
 not in the caller.
@@ -72,7 +74,7 @@ not in the caller.
 | Router | Endpoints |
 | :--- | :--- |
 | `routes/data.py` | `GET /api/overview`, `/api/processes`, `/api/v1/operation-model`, `/api/snapshot`; `GET /api/v1/data/` `tables`, `schemas`, `tables/{id}/template`; `POST /api/v1/data/import` (8 CSV files), `POST /api/v1/data/import/demo` |
-| `routes/simulation.py` | `POST /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/events`, `/events/preset`, `/fork`, `/run`, `POST /api/compare` |
+| `routes/simulation.py` | `GET /api/v1/simulation/levers`; `POST /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/events` (staff, step duration, process parameter, supplier delivery, stock arrival, new order), `/events/preset`, `/fork`, `/run`, `POST /api/compare` |
 | `routes/agent.py` | `POST /api/assistant`, `POST /api/assistant/stream` (SSE), `GET /api/assistant/runs/{id}`, `GET /api/assistant/status` |
 
 ## 5. Agent internals (`src/agent/`)
@@ -85,14 +87,19 @@ core/llm.py         OpenAI-compatible client, fallback client, streaming with st
 tools/contracts.py  ToolSpec, ToolExecutionContext, RuntimeToolResult
 tools/registry.py   which tools are visible given the active skills
 tools/executor.py   one call → one audited result; error codes the model can act on
-tools/reference/    the 4 business tools (the only agent code that imports domain/db)
+tools/reference/    the business tools: snapshot, diagnosis, simulation, web (the only agent
+                    code that imports domain/db)
 skills/             SKILL.md files + activate_skill
-guardrails/         input_guard, tool_guard, output_guard, observability
+guardrails/         input_guard, topic_guard (off-topic: regex + embeddings), tool_guard,
+                    output_guard, observability
 memory/store.py     digest extraction and history assembly within a character budget
 ```
 
-**Turn budget** (`guardrails/input_guard.RuntimeLimits`): 8 model rounds, 16 tool calls,
-90 s, 120k context characters, 24k characters per tool result.
+**Turn budget** (`guardrails/input_guard.RuntimeLimits`): 10 model rounds, 24 tool calls,
+150 s (soft), 120k context characters, 24k characters per tool result. Running out of rounds,
+tool calls or time, or an empty model answer (a reasoning model that spent its whole output
+budget thinking), does not fail the turn: `call_model` makes one more call with no tools and
+`WRAP_UP_PROMPT`, so the user always gets an answer from the evidence gathered so far.
 
 **Streaming and cancellation.** `stream()` runs the graph in a worker thread. `bind_turn_io`
 attaches an event sink (tokens, `tool_start`, `tool_result`, `stream_reset`) and a cancel flag

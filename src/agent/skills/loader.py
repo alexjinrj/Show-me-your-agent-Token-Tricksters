@@ -113,9 +113,7 @@ def make_activate_skill_tool(skills_dir: Path | None = None) -> ToolSpec[Activat
         try:
             doc = load_skill(inp.skill_name.strip(), skills_dir=skills_dir)
         except FileNotFoundError as exc:
-            available = [
-                s.name for s in list_skills(skills_dir) if s.slug != "coordinator"
-            ]
+            available = [s.name for s in list_skills(skills_dir) if s.slug != "coordinator"]
             raise ValueError(
                 f"Unknown skill {inp.skill_name!r}; available specialist skills: {available}"
             ) from exc

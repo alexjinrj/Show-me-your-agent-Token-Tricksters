@@ -44,6 +44,8 @@ ScenarioEventType = Literal[
     "resource_capacity_changed",
     "supplier_delivery_delayed",
     "inventory_replenishment",
+    "activity_duration_changed",
+    "process_parameter_changed",
 ]
 type MetricValue = int | Decimal
 

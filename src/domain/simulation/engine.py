@@ -24,10 +24,13 @@ from domain.process.definitions import (
     ProcessNodeDefinition,
     StateEffectDefinition,
 )
-from domain.serialization import canonical_hash, canonical_json
+from domain.serialization import canonical_hash, canonical_json, parse_datetime
 from domain.simulation.models import (
     AccountingImpact,
     AccountingLine,
+    NodeTimelineCounts,
+    NodeTimelineEntry,
+    PoolTimelineStatus,
     ScenarioEvent,
     SimulationCheckpoint,
     SimulationMetrics,
@@ -119,6 +122,12 @@ class RunContext:
     trace: list[SimulationTraceEvent] = field(default_factory=list)
     impacts: list[AccountingImpact] = field(default_factory=list)
     checkpoints: list[SimulationCheckpoint] = field(default_factory=list)
+    node_timeline: list[NodeTimelineEntry] = field(default_factory=list)
+    stock_blocked: set[tuple[str, str]] = field(default_factory=set)
+    completed_since_checkpoint: dict[str, int] = field(default_factory=dict)
+    # Scenario overrides of the process definition, keyed by (process_id, activity or parameter).
+    duration_overrides: dict[tuple[str, str], Decimal] = field(default_factory=dict)
+    parameter_overrides: dict[tuple[str, str], Decimal] = field(default_factory=dict)
     busy_hours: dict[str, Decimal] = field(default_factory=dict)
     cycle_started: dict[str, Decimal] = field(default_factory=dict)
     cycle_elapsed: list[Decimal] = field(default_factory=list)
@@ -336,17 +345,21 @@ def _reserve_waiting_effects(
         amount = _decimal(_effect_value(effect, bindings))
         if field_name != "quantity_available" or container is None:
             raise ValueError("wait_if_insufficient requires an inventory availability target")
+        subject = bindings["subject"]
+        node_key = f"{subject.data['process_id']}.{activity.id}"
         if _decimal(container.level) < amount:
+            context.stock_blocked.add((subject.record_id, node_key))
             context.stockout_count += 1
             context.record_system(
                 "stockout_wait_started",
-                bindings["subject"].record_id,
-                str(bindings["subject"].data["process_id"]),
+                subject.record_id,
+                str(subject.data["process_id"]),
                 activity_id=activity.id,
                 required=amount,
                 available=container.level,
             )
         yield container.get(float(amount))
+        context.stock_blocked.discard((subject.record_id, node_key))
         context.state.update(
             record.record_id,
             field_name,
@@ -357,14 +370,22 @@ def _reserve_waiting_effects(
 def _duration_wait(
     context: RunContext,
     process_id: ProcessId,
+    activity_id: str,
     duration: DurationDefinition,
     bindings: Mapping[str, StateRecord],
 ) -> Generator[simpy.Event, None, None]:
+    override = context.duration_overrides.get((process_id, activity_id))
+    if override is not None:
+        yield context.env.timeout(float(override))
+        return
     if duration.kind == "fixed":
         yield context.env.timeout(float(cast(Decimal, duration.hours)))
         return
     if duration.kind == "parameter":
-        hours = context.config.parameter(process_id, cast(str, duration.parameter))
+        name = cast(str, duration.parameter)
+        hours = context.parameter_overrides.get(
+            (process_id, name), context.config.parameter(process_id, name)
+        )
         yield context.env.timeout(float(hours))
         return
     target = _path_value(bindings, cast(str, duration.field))
@@ -456,7 +477,7 @@ def _run_workflow(
             context.record_event(activity.on_start, definition.process_id, activity.id, bindings)
         started = context.now
         yield context.env.process(
-            _duration_wait(context, definition.process_id, activity.duration, bindings)
+            _duration_wait(context, definition.process_id, activity.id, activity.duration, bindings)
         )
         if resource is not None:
             yield context.pools[resource].release()
@@ -472,6 +493,10 @@ def _run_workflow(
             context, activity, context.state.record(bindings["subject"].record_id)
         )
         context.state.complete_activity(activity_run_id, context.now)
+        node_key = f"{definition.process_id}.{activity.id}"
+        context.completed_since_checkpoint[node_key] = (
+            context.completed_since_checkpoint.get(node_key, 0) + 1
+        )
         if (
             definition.cycle_metrics is not None
             and definition.cycle_metrics.completion_activity_id == activity.id
@@ -546,6 +571,54 @@ def _apply_inventory_replenishment(
         total_cost=total_cost,
     )
     yield container.put(float(quantity))
+
+
+def validate_definition_override(config: RuntimeProcessCatalog, event: ScenarioEvent) -> None:
+    """Reject a duration/parameter override that names no real step or parameter."""
+
+    process_id = str(event.payload["process_id"])
+    if process_id not in config.definitions:
+        raise ValueError(f"unknown process {process_id!r}; allowed={sorted(config.definitions)}")
+    definition = config.definition(_process_id(process_id))
+    if event.event_type == "activity_duration_changed":
+        steps = {a.id: a for a in definition.activities}
+        activity_id = str(event.payload["activity_id"])
+        if activity_id not in steps:
+            raise ValueError(f"unknown step {activity_id!r}; allowed={sorted(steps)}")
+        if steps[activity_id].duration.kind == "until_field":
+            raise ValueError(
+                f"{activity_id} waits for a date on the order; change it with "
+                "supplier_delivery_delayed instead"
+            )
+    else:
+        name = str(event.payload["parameter"])
+        if name not in definition.parameters:
+            raise ValueError(f"unknown parameter {name!r}; allowed={sorted(definition.parameters)}")
+
+
+def _apply_definition_override(
+    context: RunContext, event: ScenarioEvent
+) -> Generator[simpy.Event, None, None]:
+    """From ``effective_day`` on, steps that start use the new duration / parameter value."""
+
+    yield context.env.timeout(float(event.effective_day * Decimal("24")))
+    _set_definition_override(context, event)
+
+
+def _set_definition_override(context: RunContext, event: ScenarioEvent) -> None:
+    process_id = str(event.payload["process_id"])
+    if event.event_type == "activity_duration_changed":
+        key = (process_id, str(event.payload["activity_id"]))
+        context.duration_overrides[key] = _decimal(event.payload["hours"])
+        context.record_system(
+            "activity_duration_changed", key[1], process_id, hours=event.payload["hours"]
+        )
+    else:
+        key = (process_id, str(event.payload["parameter"]))
+        context.parameter_overrides[key] = _decimal(event.payload["value"])
+        context.record_system(
+            "process_parameter_changed", key[1], process_id, value=event.payload["value"]
+        )
 
 
 def _apply_delivery_adjustment(
@@ -634,6 +707,103 @@ def _run_scenario_order(
     )
 
 
+def _day_zero_blocked_counts(context: RunContext) -> dict[str, int]:
+    """Compute day-0 stock-gate blocked counts matching OperationModel.from_snapshot."""
+    blocked_by_node: dict[str, int] = {}
+    remaining = {
+        str(record.data["sku"]): _decimal(record.data["quantity_available"])
+        for record in context.state.records_of_type("inventory_position")
+    }
+    o2c = context.config.definition("order_to_cash")
+    gate_nodes = {
+        act.id for act in o2c.activities if any(op.wait_if_insufficient for op in act.operations)
+    }
+    if not gate_nodes:
+        return blocked_by_node
+    waiting = sorted(
+        (
+            record
+            for record in context.state.records_of_type("sales_order")
+            if str(record.data.get("current_activity_id", "")) in gate_nodes
+            and str(record.data.get("status", "")) != "paid"
+        ),
+        key=lambda rec: (
+            -int(rec.data.get("priority", 0)),
+            parse_datetime(rec.data.get("entered_node_at")) or context.snapshot_time,
+            str(rec.data.get("object_number", "")),
+        ),
+    )
+    for so in waiting:
+        sku = str(so.data.get("sku", ""))
+        qty = _decimal(so.data.get("quantity", 0))
+        available = remaining.get(sku, Decimal("0"))
+        if available >= qty:
+            remaining[sku] = available - qty
+        else:
+            node_key = f"order_to_cash.{so.data.get('current_activity_id', '')}"
+            blocked_by_node[node_key] = blocked_by_node.get(node_key, 0) + 1
+    return blocked_by_node
+
+
+def _record_node_timeline(context: RunContext, day: int) -> None:
+    queued_counts: dict[str, int] = {}
+    in_progress_counts: dict[str, int] = {}
+    blocked_counts: dict[str, int] = {}
+    all_node_keys: list[str] = []
+
+    for defn in context.config.definitions.values():
+        for act in defn.activities:
+            key = f"{defn.process_id}.{act.id}"
+            all_node_keys.append(key)
+            queued_counts[key] = 0
+            in_progress_counts[key] = 0
+            blocked_counts[key] = 0
+        for record in context.state.records_of_type(defn.primary_object_type):
+            current_node = str(record.data.get("current_activity_id", defn.initial_activity_id))
+            status = str(record.data.get("status", ""))
+            if current_node in defn.terminal_activity_ids and status == "paid":
+                continue
+            key = f"{defn.process_id}.{current_node}"
+            if key in queued_counts:
+                queued_counts[key] += 1
+
+    if day == 0:
+        for key, count in _day_zero_blocked_counts(context).items():
+            blocked_counts[key] = count
+    else:
+        for act_run in context.state.records_of_kind("activity_run"):
+            if act_run.data.get("status") == "running":
+                key = f"{act_run.data['process_id']}.{act_run.data['activity_id']}"
+                if key in in_progress_counts:
+                    in_progress_counts[key] += 1
+        for _, key in context.stock_blocked:
+            if key in blocked_counts:
+                blocked_counts[key] += 1
+
+    completed_counts = dict(context.completed_since_checkpoint)
+    context.completed_since_checkpoint.clear()
+
+    nodes = {
+        key: NodeTimelineCounts(
+            queued=queued_counts[key],
+            in_progress=in_progress_counts[key],
+            blocked=blocked_counts[key],
+            completed_today=completed_counts.get(key, 0),
+        )
+        for key in all_node_keys
+    }
+    pools = {
+        name: PoolTimelineStatus(
+            capacity=pool.capacity,
+            busy=0
+            if day == 0
+            else max(0, min(pool.capacity, int(round(pool.capacity - pool.tokens.level)))),
+        )
+        for name, pool in sorted(context.pools.items())
+    }
+    context.node_timeline.append(NodeTimelineEntry(day=day, nodes=nodes, pools=pools))
+
+
 def _checkpoint(context: RunContext, day: int) -> None:
     changes, event_ids = context.state.drain_checkpoint_changes()
     context.checkpoints.append(
@@ -647,6 +817,7 @@ def _checkpoint(context: RunContext, day: int) -> None:
             state_hash=context.state.state_hash(context.now),
         )
     )
+    _record_node_timeline(context, day)
 
 
 def _result_metrics(context: RunContext) -> SimulationMetrics:
@@ -740,6 +911,13 @@ def run_simulation(
         minimum_cash=state.balance("CASH"),
     )
 
+    # Day-0 definition overrides must be in place before any order starts a step at hour 0.
+    for event in events:
+        if event.event_type in {"activity_duration_changed", "process_parameter_changed"}:
+            validate_definition_override(config, event)
+            if event.effective_day == 0:
+                _set_definition_override(context, event)
+
     for definition in config.definitions.values():
         subjects = [
             record
@@ -758,6 +936,9 @@ def run_simulation(
             env.process(_apply_inventory_replenishment(context, event))
         elif event.event_type == "supplier_delivery_delayed":
             env.process(_apply_delivery_adjustment(context, event))
+        elif event.event_type in {"activity_duration_changed", "process_parameter_changed"}:
+            if event.effective_day > 0:
+                env.process(_apply_definition_override(context, event))
         elif event.event_type == "order_arrival":
             scenario_sequence += 1
             env.process(
@@ -809,4 +990,5 @@ def run_simulation(
         event_trace=tuple(context.trace),
         accounting_impacts=tuple(context.impacts),
         checkpoints=tuple(context.checkpoints),
+        node_timeline=tuple(context.node_timeline),
     )

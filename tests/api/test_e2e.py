@@ -57,7 +57,8 @@ def test_full_demo_flow(client: TestClient) -> None:
 
     # Run and compare (deterministic).
     run = client.post(
-        f"/api/sessions/{baseline_id}/run", json={"horizon_days": 30, "random_seed": 42}
+        f"/api/sessions/{baseline_id}/run",
+        json={"horizon_days": 30, "random_seed": 42, "include_trace": True},
     )
     assert run.status_code == 200
     assert len(run.json()["event_trace"]) > 0

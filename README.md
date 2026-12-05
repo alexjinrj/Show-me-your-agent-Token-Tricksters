@@ -99,14 +99,26 @@ input_guard → prepare_context → call_model ⇄ execute_tools → guard_tool_
     dataset. It can filter, follow a relation (`expand`), group (optionally by day/week/month),
     aggregate (count/sum/avg/min/max), sort and page. It is a JSON query, not SQL, so it can
     only read the snapshot.
-  - `run_what_if_simulation`: baseline vs. changed simulation run.
+  - `diagnose_bottleneck`: why a step is stuck, in one call (`domain/analytics/diagnosis.py`):
+    ranked causes with numbers (stock shortage per SKU and whether open purchase orders cover it,
+    staff capacity and hours to clear, overdue orders).
+  - `list_simulation_levers` / `run_what_if_simulation`: every operation-model parameter a
+    scenario can change (`domain/simulation/levers.py`: staff per pool, hours per step, payment
+    terms, supplier delivery dates, stock arrivals, extra orders), and a baseline vs. changed run
+    with up to 8 changes, reporting metric deltas and which steps end with more or fewer orders.
+  - `web_search` (only with `TAVILY_API_KEY`): public web facts, cited, marked as external.
 
   All of these use the same rows and KPI definitions as the dashboard.
 - **Skills** (`agent/skills/*/SKILL.md`): the base prompt lists specialist skills; the model calls
-  `activate_skill("scenario-simulation")` to load that playbook and unlock the simulation tool.
-- **Guardrails** (`agent/guardrails/`): block prompt-injection input; mark tool data as untrusted;
+  `activate_skill("scenario-simulation")` to load that playbook and unlock the simulation tools.
+- **Guardrails** (`agent/guardrails/`): block prompt-injection input; keep questions on the
+  business (`topic_guard.py`: regex first, then embedding similarity when `EMBEDDING_*` is set);
+  mark tool data as untrusted;
   check simulation evidence *before* the model can describe it; audit that numbers in the reply
   appear in the evidence.
+- **Budgets** never end a turn silently: when rounds, tool calls or time run out, or the model
+  returns an empty answer, it gets one more call with no tools and must answer from the evidence
+  it has.
 - **Memory** (`agent/memory/`): each finished turn keeps a short digest of IDs and key numbers,
   so a follow-up like "now add two workers" can reuse the previous simulation.
 
@@ -128,6 +140,8 @@ Tabs 01–03 work without an LLM key.
 | `OPENAI_FALLBACK_MODEL`, `OPENAI_FALLBACK_BASE_URL`, `OPENAI_FALLBACK_API_KEY` | unset | Used automatically if the primary fails |
 | `BC_VALIDATE_LLM_ON_STARTUP` | `1` | Probe `/models` once at startup |
 | `BC_DB_PATH`, `BC_DEMO_DATA_DIR` | `.local/state.db`, `datasets/adventureworks_demo` | Database file and initial dataset |
+| `LLM_MAX_OUTPUT_TOKENS` | `8192` | Output budget per model call, including a reasoning model's hidden thinking |
+| `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL` | unset | Semantic check of the off-topic guardrail (any OpenAI-compatible `/embeddings`); regex only when unset |
 | `TAVILY_API_KEY` | unset | If set, the assistant gets a `web_search` tool (public web, cited, marked as external; only the query is sent) |
 | `BC_UPLOAD_TOKEN` | unset | If set, dataset imports require an `X-Upload-Token` header; if unset, imports work only when serving on localhost |
 

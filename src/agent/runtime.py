@@ -18,6 +18,7 @@ from agent.core.graph import (
 )
 from agent.core.llm import LLMClient, LLMHealthStatus
 from agent.guardrails import RuntimeLimits
+from agent.guardrails.topic_guard import TopicGuard
 from agent.memory import ConversationMemoryStore
 from agent.skills import build_system_prompt
 from agent.state import AgentTurnState
@@ -35,9 +36,10 @@ class AgentRuntime:
         store: ConversationMemoryStore,
         llm_client: LLMClient | None,
         *,
-        max_rounds: int = 8,
-        max_tool_calls: int = 16,
+        max_rounds: int = 10,
+        max_tool_calls: int = 24,
         max_concurrent_turns: int = 4,
+        topic_guard: TopicGuard | None = None,
     ) -> None:
         self.executor = executor
         self.store = store
@@ -61,6 +63,7 @@ class AgentRuntime:
                     max_tool_calls=self.max_tool_calls,
                 ),
                 system_prompt=SYSTEM_RULES,
+                topic_guard=topic_guard,
             )
         )
 
@@ -100,9 +103,7 @@ class AgentRuntime:
         probe = getattr(client, "health_check", None)
         if callable(probe):
             result = probe()
-            status_dict = (
-                result.to_dict() if isinstance(result, LLMHealthStatus) else dict(result)
-            )
+            status_dict = result.to_dict() if isinstance(result, LLMHealthStatus) else dict(result)
         else:
             status_dict = LLMHealthStatus(
                 status="unverified",

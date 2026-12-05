@@ -19,14 +19,11 @@
           <button type="button" data-page-target="overview" aria-label="Data and BI" title="Data & BI" class="active" aria-current="page">
             <span class="nav-icon">01</span><span><b>Data &amp; BI</b><small>Tables, CRUD &amp; visual KPIs</small></span>
           </button>
-          <button type="button" data-page-target="operations" aria-label="Process Model" title="Process Model">
-            <span class="nav-icon">02</span><span><b>Process Model</b><small>OOP queues &amp; live flow</small></span>
-          </button>
-          <button type="button" data-page-target="simulation" aria-label="Scenario Lab" title="Scenario Lab">
-            <span class="nav-icon">03</span><span><b>Scenario Lab</b><small>What-if build &amp; compare</small></span>
+          <button type="button" data-page-target="operations" aria-label="Operations" title="Operations">
+            <span class="nav-icon">02</span><span><b>Operations</b><small>Enterprise flow &amp; what-if</small></span>
           </button>
           <button type="button" data-page-target="assistant" aria-label="AI Insights" title="AI Insights">
-            <span class="nav-icon">04</span><span><b>AI Insights</b><small>Streaming analysis &amp; evidence</small></span>
+            <span class="nav-icon">03</span><span><b>AI Insights</b><small>Streaming analysis &amp; evidence</small></span>
           </button>
         </nav>
 
@@ -120,7 +117,7 @@
                   <button id="export-table-csv" class="secondary-button-dark" type="button">Export CSV</button>
                 </div>
               </div>
-              <p class="section-lead">Data changes only by importing a complete dataset (all 8 CSV files, validated together). To explore changes, run a scenario in the Scenario Lab.</p>
+              <p class="section-lead">Data changes only by importing a complete dataset (all 8 CSV files, validated together). To explore changes, switch to What-if mode in Operations.</p>
 
               <section id="upload-guide-panel" class="upload-guide-panel" hidden></section>
 
@@ -184,108 +181,99 @@
           </section>
 
           <section class="page-view" data-page="operations" hidden>
-            <section class="panel process-model-hero" id="processes-panel">
-              <div class="panel-heading">
-                <div>
-                  <p class="module-kicker">OOP PROCESS OPERATION MODEL</p>
-                  <h2>Object Queues, Shared Pools &amp; YAML Flow</h2>
+            <section class="panel ops-workspace-panel" id="processes-panel">
+              <div id="ops-toolbar" class="ops-toolbar">
+                <div class="ops-toolbar-left">
+                  <div class="mode-switch" role="tablist" aria-label="Operations view mode">
+                    <button id="ops-mode-actual" type="button" data-ops-mode="actual" class="mode-btn active" role="tab" aria-selected="true">Actual</button>
+                    <button id="ops-mode-whatif" type="button" data-ops-mode="whatif" class="mode-btn" role="tab" aria-selected="false">What-if</button>
+                  </div>
+                  <div class="ops-object-search-wrap">
+                    <input id="ops-object-search" type="search" list="ops-object-datalist" placeholder="Locate order (e.g. SO-001, PO-002)…" aria-label="Locate sales or purchase order" />
+                    <datalist id="ops-object-datalist"></datalist>
+                    <button id="ops-object-clear" type="button" class="ops-search-clear" hidden aria-label="Clear located order">×</button>
+                  </div>
                 </div>
-                <span class="badge">Live OOP Model</span>
-              </div>
-              <p class="section-lead">Every uploaded Sales Order &amp; Purchase Order is hydrated into a linked OOP object flowing through the YAML process nodes—exposing per-node queue depth, passed throughput, work/drain hours, and stock-gate blockages.</p>
-              <div id="operation-model-summary" class="operation-model-summary"></div>
-              <div id="oop-object-tracer" class="oop-object-tracer"></div>
-              <div id="process-flows" class="process-flows"></div>
-              <div id="node-detail" class="node-detail">Select any activity node above to inspect its live object queue, work/drain math, YAML operations, and Dr/Cr postings.</div>
-            </section>
-
-            <section class="panel operations-summary">
-              <div class="panel-heading"><div><p class="module-kicker">PROCESS WORKLOAD &amp; CAPACITY</p><h2>Current Snapshot State</h2></div><span class="badge">Actual</span></div>
-              <p class="section-lead">Live bottleneck counts and resource capacities mapped onto the process model above.</p>
-              <div id="operations-kpis" class="module-stats loading-block">Loading operations data…</div>
-              <div class="module-grid two-column">
-                <div class="module-section"><h3>Objects by current step</h3><div id="operations-nodes" class="scroll-table"></div></div>
-                <div class="module-section"><h3>Configured resources</h3><div id="operations-resources" class="scroll-table"></div></div>
-              </div>
-              <details class="module-note-details"><summary>Data notes</summary><div id="operations-note" class="module-note"></div></details>
-            </section>
-          </section>
-
-          <section class="page-view" data-page="simulation" hidden>
-            <section class="panel scenario-quickstart" id="scenario-quickstart-panel">
-              <div class="panel-heading">
-                <div>
-                  <p class="module-kicker">STANDALONE WHAT-IF WORKBENCH</p>
-                  <h2>One-Click What-If Experiments</h2>
-                </div>
-                <div class="explorer-head-actions">
-                  <span class="badge">Isolated Sandbox</span>
-                  <button id="reset-scenario-btn" type="button" class="secondary-button-dark">Reset Lab</button>
+                <div class="ops-toolbar-right">
+                  <span id="ops-snapshot-meta" class="ops-snapshot-meta">Loading snapshot…</span>
                 </div>
               </div>
-              <p class="section-lead">Test staffing or supplier changes manually right here without using AI. Every run uses a detached copy of your current DataSnapshot.</p>
 
-              <div class="quick-compare-actions" aria-label="Quick scenario templates">
-                <button id="quick-compare-warehouse" type="button" class="quick-scenario-btn">
-                  <b>+1 Warehouse Worker vs Baseline</b>
-                  <small>Compare adding 1 warehouse picker against current capacity</small>
-                </button>
-                <button id="quick-compare-warehouse-2" type="button" class="quick-scenario-btn">
-                  <b>+2 Warehouse Workers vs Baseline</b>
-                  <small>Compare adding 2 warehouse pickers against current capacity</small>
-                </button>
-                <button id="quick-compare-supplier" type="button" class="quick-scenario-btn">
-                  <b>Expedite Supplier (-3d) vs Baseline</b>
-                  <small>Compare advancing inbound PO replenishment by 3 days</small>
-                </button>
+              <div id="whatif-bar" class="whatif-bar" hidden>
+                <div class="whatif-bar-head">
+                  <div class="whatif-bar-title">
+                    <span id="whatif-safety-badge" class="whatif-safety-badge">Simulated What-if · Actual State unchanged</span>
+                    <div class="whatif-quick-presets" aria-label="Quick scenario adjustments">
+                      <button id="whatif-preset-warehouse" type="button" class="whatif-preset-btn">+1 Warehouse</button>
+                      <button id="whatif-preset-supplier" type="button" class="whatif-preset-btn">Expedite PO -3d</button>
+                      <button id="whatif-reset-btn" type="button" class="whatif-reset-btn">Reset</button>
+                    </div>
+                  </div>
+                  <div class="whatif-run-controls">
+                    <label class="whatif-horizon-label">
+                      <span>Horizon</span>
+                      <select id="whatif-horizon" aria-label="Simulation horizon days">
+                        <option value="7">7 days</option>
+                        <option value="14" selected>14 days</option>
+                        <option value="30">30 days</option>
+                      </select>
+                    </label>
+                    <button id="whatif-run-btn" type="button" class="whatif-run-btn">Simulate</button>
+                  </div>
+                </div>
+                <div id="whatif-change-chips" class="whatif-change-chips" aria-live="polite"></div>
               </div>
 
-              <div id="scenario-stepper" class="scenario-stepper" aria-label="Scenario workflow progress">
-                <span class="step-chip" data-step="baseline">1. Baseline</span>
-                <span class="step-chip" data-step="events">2. What-If Changes</span>
-                <span class="step-chip" data-step="compare">3. Compare &amp; Replay</span>
+              <div id="whatif-kpi-strip" class="whatif-kpi-strip" hidden></div>
+              <div id="whatif-zero-impact" class="whatif-zero-impact" hidden></div>
+
+              <div class="ops-workspace-body">
+                <div id="ops-flow-canvas" class="ops-flow-canvas" aria-label="Enterprise process flow map">
+                  <svg id="ops-flow-svg" class="ops-flow-svg" aria-hidden="true"></svg>
+                  <div id="ops-lane-o2c" class="flow-lane" data-process-id="order_to_cash"></div>
+                  <div id="ops-shared-resources" class="shared-resources-band">
+                    <div class="shared-band-section">
+                      <div class="shared-band-label">Shared Staff Pools</div>
+                      <div id="ops-resource-pools" class="resource-pools-row"></div>
+                    </div>
+                    <div class="shared-band-section shared-band-inventory">
+                      <div class="shared-band-label">Shared Inventory Pool</div>
+                      <div id="ops-inventory-pool" class="inventory-pool-summary"></div>
+                    </div>
+                  </div>
+                  <div id="ops-lane-p2p" class="flow-lane" data-process-id="procure_to_pay"></div>
+                </div>
+
+                <aside id="ops-inspector-drawer" class="ops-drawer" hidden aria-label="Contextual inspector">
+                  <div class="ops-drawer-header">
+                    <div>
+                      <p id="ops-drawer-kicker" class="module-kicker">INSPECTOR</p>
+                      <h3 id="ops-drawer-title">Select a node or pool</h3>
+                      <p id="ops-drawer-subtitle" class="muted"></p>
+                    </div>
+                    <button id="ops-drawer-close" type="button" class="icon-button" aria-label="Close inspector drawer">×</button>
+                  </div>
+                  <div id="ops-drawer-body" class="ops-drawer-body"></div>
+                </aside>
               </div>
-            </section>
 
-            <div class="scenario-workbench-grid">
-              <section class="panel focused-panel" id="scenario-panel">
-                <div class="panel-heading"><div><p class="module-kicker">CUSTOM SCENARIO</p><h2>Scenario Builder</h2></div><span class="badge">Manual Control</span></div>
-                <p class="section-lead">Create a baseline session, stack custom events, then pin &amp; fork an alternative.</p>
-                <form id="session-form" class="stacked compact-form">
-                  <label>Session name <input id="session-name" value="Baseline" required /></label>
-                  <button type="submit">Create session</button>
-                </form>
-                <div id="session-info" class="scenario-session-banner muted">No active session yet — click a 1-click template above or Create session.</div>
-                <form id="event-form" class="stacked" hidden>
-                  <label>Event type<select id="event-type"><option value="order_arrival">Add demand (order_arrival)</option><option value="resource_capacity_changed">Staffing / capacity (resource_capacity_changed)</option><option value="supplier_delivery_delayed">Supplier lead time (supplier_delivery_delayed)</option></select></label>
-                  <label>Effective simulated day <input id="event-day" type="number" value="0" min="0" step="0.25" /></label>
-                  <div id="event-fields" class="field-grid"></div>
-                  <div class="row"><button type="submit">Add event</button><button type="button" id="preset-warehouse">Preset: +1 warehouse worker</button><button type="button" id="preset-supplier">Preset: expedite supplier</button></div>
-                </form>
-                <ul id="event-list" class="event-list"></ul>
-                <form id="run-form" class="row run-form" hidden>
-                  <label>Horizon days <input id="horizon" type="number" value="30" min="1" /></label>
-                  <label>Seed <input id="seed" type="number" value="42" min="0" /></label>
-                  <button type="submit">Run simulation</button>
-                </form>
-                <div id="run-metrics" class="metrics"></div>
-              </section>
-
-              <section class="panel focused-panel" id="comparison-panel">
-                <div class="panel-heading"><div><p class="module-kicker">COUNTERFACTUAL DIFF</p><h2>Scenario Comparison</h2></div><span class="badge">Baseline vs Alt</span></div>
-                <p class="section-lead">Pin your baseline run, add what-if events on the forked alternative, then compare side by side.</p>
-                <div class="row action-row"><button id="set-baseline" type="button" disabled>Pin current run as baseline</button><button id="run-compare" type="button" disabled>Compare with baseline</button></div>
-                <div id="comparison-table" class="comparison"></div>
-              </section>
-            </div>
-
-            <section class="panel focused-panel" id="playback-panel">
-              <div class="panel-heading"><div><p class="module-kicker">EXECUTION TRACE</p><h2>Process Trace Playback</h2></div><span class="badge">Step replay</span></div>
-              <p class="section-lead">Step through the discrete-event timeline and audit double-entry accounting postings for the active run.</p>
-              <div class="row playback-controls"><button id="play" type="button" disabled>Play</button><button id="pause" type="button" disabled>Pause</button><button id="step" type="button" disabled>Step</button><input id="scrub" type="range" min="0" max="0" value="0" disabled /><span id="clock" class="mono">hour 0</span></div>
-              <div id="playback-spotlight" class="playback-spotlight muted">Run any simulation above to inspect step-by-step events, resource utilization, and accounting impacts.</div>
-              <div id="utilization" class="utilization"></div>
-              <details><summary>Trace and audit evidence</summary><div id="audit-evidence"></div><h3>Ordered process events (first 100)</h3><div id="trace-table" class="scroll-table"></div><h3>Balanced accounting impacts (first 100)</h3><div id="accounting-table" class="scroll-table"></div></details>
+              <div id="ops-playback-bar" class="ops-playback-bar" hidden>
+                <div class="playback-controls">
+                  <button id="play" type="button" disabled>Play</button>
+                  <button id="pause" type="button" disabled>Pause</button>
+                  <button id="step" type="button" disabled>Step</button>
+                  <input id="scrub" type="range" min="0" max="0" value="0" disabled aria-label="Simulation timeline day" />
+                  <span id="clock" class="mono">Day 0</span>
+                </div>
+                <details id="ops-audit-drawer" class="ops-audit-drawer">
+                  <summary>Trace &amp; audit evidence</summary>
+                  <div id="audit-evidence"></div>
+                  <h4>Ordered process events (first 100)</h4>
+                  <div id="trace-table" class="scroll-table"></div>
+                  <h4>Balanced accounting impacts (first 100)</h4>
+                  <div id="accounting-table" class="scroll-table"></div>
+                </details>
+              </div>
             </section>
           </section>
 

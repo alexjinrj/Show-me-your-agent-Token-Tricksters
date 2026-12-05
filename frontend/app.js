@@ -4,12 +4,11 @@
 // arrive as strings (Decimal) from the API and are displayed verbatim.
 
 const state = {
-  sessionId: null,
   conversationId: null,
   chatBusy: false,
-  events: [],
   processes: [],
   operationModel: null,
+  snapshotMeta: null,
   tracedObjectNumber: null,
   dataTables: [],
   dataSchemas: null,
@@ -21,14 +20,21 @@ const state = {
   tablePage: 1,
   tablePageSize: "15",
   biView: "both",
-  nodeObjects: {},
-  resourceCapacities: {},
-  selectedProcessId: null,
-  selectedNodeId: null,
-  lastRun: null,
-  baselineSessionId: null,
-  baselineRunId: null,
-  playback: { timer: null, index: 0, trace: [], hours: [] },
+  opsMode: "actual",
+  selectedInspector: null,
+  highlightedPool: null,
+  highlightedInventory: false,
+  whatif: {
+    changes: [],
+    nextChangeId: 1,
+    horizonDays: 14,
+    seed: 42,
+    baselineSessionId: null,
+    altSessionId: null,
+    compareResult: null,
+    auditLoadedRunId: null,
+  },
+  playback: { timer: null, day: 0, maxDay: 0 },
 };
 
 async function api(path, options) {
@@ -67,21 +73,22 @@ function el(tag, className, text) {
   return node;
 }
 
-// ---- OOP Process Operation Model (Queues, Pools & Object Journeys) -----------
-
-const ROLE_TONES = {
-  sales_staff: "role-sales",
-  finance_staff: "role-finance",
-  warehouse_staff: "role-warehouse",
-  purchasing_staff: "role-purchasing",
-};
+// ---- Enterprise Flow Map & Unified Operations Workspace ----------------------
 
 const WORKLOAD_TONES = {
   blocked: "tone-bad",
   bottleneck: "tone-warn",
   active: "tone-good",
-  flowing: "tone-info",
+  flowing: "tone-good",
   idle: "tone-neutral",
+};
+
+const WORKLOAD_LABELS = {
+  blocked: "⛔ Blocked",
+  bottleneck: "▲ Bottleneck",
+  active: "● Active",
+  flowing: "● Flowing",
+  idle: "○ Idle",
 };
 
 function tableWriteHeaders() {
@@ -93,441 +100,578 @@ async function refreshAllData() {
   await Promise.all([loadReference(), loadOverview()]);
 }
 
-function renderOperationModelSummary(model) {
-  const container = document.getElementById("operation-model-summary");
-  if (!container || !model) return;
-  container.innerHTML = "";
-  const s = model.summary || {};
-
-  const metricsStrip = el("div", "op-model-metrics");
-  [
-    ["OOP Objects", formatNumber(s.total_objects || 0)],
-    ["In Active Queues", formatNumber(s.active_in_queues || 0)],
-    ["Blocked at Gates", formatNumber(s.blocked_objects || 0), s.blocked_objects ? "critical" : ""],
-    ["Completed", formatNumber(s.completed_objects || 0)],
-    ["Queued Work Hours", `${formatNumber(s.total_queued_work_hours || 0, 1)}h`],
-    ["Top Bottleneck", s.top_bottleneck ? humanize(s.top_bottleneck.split(".").pop()) : "None"],
-  ].forEach(([label, value, tone = ""]) => {
-    const stat = el("div", `op-model-stat ${tone}`.trim());
-    stat.appendChild(el("strong", null, value));
-    stat.appendChild(el("span", null, label));
-    metricsStrip.appendChild(stat);
-  });
-  container.appendChild(metricsStrip);
-
-  // Shared Resource Pools & Shared Inventory Gate Bridge
-  const poolsGrid = el("div", "op-pools-grid");
-
-  const resCard = el("section", "op-pool-card");
-  resCard.appendChild(el("h4", null, "Shared Resource Pool Load (Across Processes)"));
-  const resBars = el("div", "op-pool-list");
-  (model.resource_pools || []).forEach((pool) => {
-    const row = el("div", "op-pool-row");
-    const head = el("div", "op-pool-head");
-    head.appendChild(el("b", null, `${humanize(pool.resource_type)} (${formatNumber(pool.capacity_units)} units)`));
-    const drainTxt = pool.estimated_drain_hours != null
-      ? `~${formatNumber(pool.estimated_drain_hours, 1)}h drain`
-      : "No capacity";
-    head.appendChild(el("span", "mono muted", `${formatNumber(pool.queued_objects)} queued · ${formatNumber(pool.queued_work_hours, 1)}h work · ${drainTxt}`));
-    row.appendChild(head);
-    const track = el("div", "distribution-track");
-    const fill = el("div", `distribution-fill ${pool.blocked_objects ? "critical" : ""}`.trim());
-    const pct = pool.estimated_drain_hours != null ? Math.min(100, Math.max(4, Number(pool.estimated_drain_hours) * 12)) : 0;
-    fill.style.width = `${pct}%`;
-    track.appendChild(fill);
-    row.appendChild(track);
-    resBars.appendChild(row);
-  });
-  resCard.appendChild(resBars);
-  poolsGrid.appendChild(resCard);
-
-  const invCard = el("section", "op-pool-card");
-  invCard.appendChild(el("h4", null, "Shared Inventory Stock Gate (O2C Demand vs P2P Supply)"));
-  const invList = el("div", "op-inv-gate-list");
-  const sortedInv = [...(model.inventory_pool || [])].sort((a, b) => Number(a.net_after_queue) - Number(b.net_after_queue));
-  sortedInv.slice(0, 8).forEach((item) => {
-    const row = el("div", `op-inv-gate-row status-${item.status}`);
-    const left = el("div", "op-inv-gate-left");
-    left.appendChild(el("b", "mono", item.sku));
-    left.appendChild(el("span", "muted", item.item_name));
-    row.appendChild(left);
-    const right = el("div", "op-inv-gate-right mono");
-    const netNum = Number(item.net_after_queue);
-    const netLabel = netNum < 0 ? `SHORT ${formatNumber(Math.abs(netNum))}` : `Net +${formatNumber(netNum)}`;
-    right.appendChild(el("span", null, `Stock ${formatNumber(item.on_hand)} · Queued ${formatNumber(item.queued_o2c_demand)}`));
-    const pill = el("span", `status-pill ${item.status === "shortage" ? "tone-bad" : item.status === "low" ? "tone-warn" : "tone-good"}`, netLabel);
-    right.appendChild(pill);
-    row.appendChild(right);
-    invList.appendChild(row);
-  });
-  invCard.appendChild(invList);
-  poolsGrid.appendChild(invCard);
-
-  container.appendChild(poolsGrid);
+function formatAsOfDate(isoValue) {
+  if (!isoValue) return "Snapshot";
+  const parsed = new Date(isoValue);
+  if (Number.isNaN(parsed.getTime())) return String(isoValue);
+  return new Intl.DateTimeFormat("en-SG", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "Asia/Singapore",
+  }).format(parsed);
 }
 
-function renderOopObjectTracer(model) {
-  const container = document.getElementById("oop-object-tracer");
-  if (!container || !model) return;
-  container.innerHTML = "";
-  const objects = model.objects || [];
-  if (!objects.length) {
-    container.appendChild(el("p", "muted", "No Sales Order or Purchase Order OOP objects loaded."));
-    return;
-  }
-
-  if (!state.tracedObjectNumber || !objects.some((o) => o.object_number === state.tracedObjectNumber)) {
-    const blockedOrBacklog = objects.find((o) => o.blocking_reason || o.status === "backlog");
-    state.tracedObjectNumber = (blockedOrBacklog || objects[0]).object_number;
-  }
-  const activeObj = objects.find((o) => o.object_number === state.tracedObjectNumber);
-
-  const bar = el("div", "tracer-bar");
-  const selectWrap = el("label", "tracer-select-label");
-  selectWrap.appendChild(el("span", null, "Trace OOP Object Journey"));
-  const select = document.createElement("select");
-  select.id = "oop-tracer-select";
-  objects.forEach((obj) => {
-    const opt = document.createElement("option");
-    opt.value = obj.object_number;
-    const flag = obj.blocking_reason ? " [BLOCKED]" : obj.status === "backlog" ? " [BACKLOG]" : "";
-    opt.textContent = `${obj.object_number} · ${obj.sku} × ${formatNumber(obj.quantity)} · ${obj.current_node_id}${flag}`;
-    if (obj.object_number === state.tracedObjectNumber) opt.selected = true;
-    select.appendChild(opt);
-  });
-  select.addEventListener("change", (e) => selectTracedObject(e.target.value));
-  selectWrap.appendChild(select);
-  bar.appendChild(selectWrap);
-
-  if (activeObj) {
-    const meta = el("div", "tracer-object-card");
-    meta.appendChild(el("span", "status-pill tone-neutral", humanize(activeObj.object_type)));
-    meta.appendChild(el("b", "mono", activeObj.object_number));
-    meta.appendChild(el("span", null, `${activeObj.party_name} · ${activeObj.sku} × ${formatNumber(activeObj.quantity)} (${formatSgd(activeObj.amount)})`));
-    meta.appendChild(el("span", `status-pill ${statusPillTone(activeObj.status)}`, `${humanize(activeObj.status)} @ ${activeObj.current_node_id}`));
-    if (activeObj.blocking_reason) {
-      meta.appendChild(el("span", "status-pill tone-bad", activeObj.blocking_reason));
-    }
-    if (activeObj.linked_pos?.length) {
-      meta.appendChild(el("span", "status-pill tone-info", `PO: ${activeObj.linked_pos.join(", ")}`));
-    }
-    bar.appendChild(meta);
-  }
-  container.appendChild(bar);
+function getEffectivePoolCapacity(pool) {
+  const baseCap = Number(pool.capacity_units || 0);
+  if (state.opsMode !== "whatif") return baseCap;
+  const deltaSum = state.whatif.changes
+    .filter((c) => c.event_type === "resource_capacity_changed" && c.resource_type === pool.resource_type)
+    .reduce((acc, c) => acc + Number(c.capacity_delta || 0), 0);
+  return Math.max(1, baseCap + deltaSum);
 }
 
-function selectTracedObject(objectNumber) {
-  state.tracedObjectNumber = objectNumber;
-  renderOopObjectTracer(state.operationModel);
-  applyTracedObjectHighlights();
-  const obj = (state.operationModel?.objects || []).find((o) => o.object_number === objectNumber);
-  if (obj) {
-    const lane = (state.operationModel?.lanes || []).find((l) => l.process_id === obj.process_id);
-    const queue = lane?.queues?.find((q) => q.node_id === obj.current_node_id);
-    if (lane && queue) selectProcessNode(lane, queue);
-  }
+function getTimelineNodeSnapshot(side, day, nodeKey) {
+  const timeline = side?.node_timeline || [];
+  const entry = timeline[day] || timeline[timeline.length - 1];
+  return entry?.nodes?.[nodeKey] || null;
 }
 
-function applyTracedObjectHighlights() {
-  const obj = (state.operationModel?.objects || []).find((o) => o.object_number === state.tracedObjectNumber);
-  const statuses = obj?.step_statuses || {};
-  document.querySelectorAll(".node-chain").forEach((chain) => {
-    const isTargetProcess = obj && chain.dataset.processId === obj.process_id;
-    chain.querySelectorAll(".node").forEach((btn) => {
-      const st = isTargetProcess ? statuses[btn.dataset.nodeId] : null;
-      btn.classList.toggle("trace-completed", st === "completed");
-      btn.classList.toggle("trace-queued", st === "queued");
-      btn.classList.toggle("trace-blocked", st === "blocked");
-      btn.classList.toggle("trace-upcoming", st === "upcoming");
-    });
-  });
+function getTimelinePoolSnapshot(side, day, resourceType) {
+  const timeline = side?.node_timeline || [];
+  const entry = timeline[day] || timeline[timeline.length - 1];
+  return entry?.pools?.[resourceType] || null;
 }
 
-function selectProcessNode(lane, queue) {
-  state.selectedProcessId = lane.process_id;
-  state.selectedNodeId = queue.node_id;
-  document.querySelectorAll(".node-chain .node").forEach((btn) => {
-    const isSelected =
-      btn.dataset.nodeId === queue.node_id &&
-      btn.closest?.(".node-chain")?.dataset.processId === lane.process_id;
-    btn.classList.toggle("selected", Boolean(isSelected));
-  });
-  renderNodeDetail(lane, queue);
-}
-
-function renderProcesses(processesPayload, operationModel) {
-  state.processes = processesPayload?.processes || [];
-  state.operationModel = operationModel || null;
-  renderOperationModelSummary(operationModel);
-  renderOopObjectTracer(operationModel);
-
-  const container = document.getElementById("process-flows");
-  container.innerHTML = "";
-  let defaultSelection = null;
-
-  const lanes = operationModel?.lanes || [];
+function findLaneAndQueue(processId, nodeId) {
+  const lanes = state.operationModel?.lanes || [];
   for (const lane of lanes) {
-    const wrap = el("details", "process-flow");
-    wrap.open = true;
-    const queues = lane.queues || [];
-
-    const summary = el("summary", "process-summary");
-    const summaryCopy = el("span", "process-summary-copy");
-    summaryCopy.appendChild(el("b", null, lane.label));
-    summaryCopy.appendChild(
-      el(
-        "small",
-        null,
-        `${lane.process_id} · object: ${lane.primary_object_type} · ${formatNumber(lane.object_count)} total objects · ${formatNumber(lane.active_in_queues)} in queues · ${formatNumber(lane.completed_count)} completed`
-      )
-    );
-    summary.appendChild(summaryCopy);
-
-    const summaryBadges = el("span", "process-summary-badges");
-    summaryBadges.appendChild(el("span", "process-count", `${queues.length} nodes`));
-    if (lane.blocked_count > 0) {
-      summaryBadges.appendChild(el("span", "status-pill tone-bad", `${lane.blocked_count} blocked`));
-    }
-    if (lane.active_in_queues > 0) {
-      summaryBadges.appendChild(el("span", "process-live-pill", `${formatNumber(lane.active_in_queues)} queued`));
-    }
-    summary.appendChild(summaryBadges);
-    wrap.appendChild(summary);
-
-    const chain = el("div", "node-chain");
-    chain.dataset.processId = lane.process_id;
-
-    queues.forEach((queue, index) => {
-      if (!defaultSelection && (queue.blocked_count > 0 || queue.queue_depth > 0)) {
-        defaultSelection = { lane, queue };
-      }
-      if (
-        state.selectedProcessId === lane.process_id &&
-        state.selectedNodeId === queue.node_id
-      ) {
-        defaultSelection = { lane, queue };
-      }
-
-      const roleTone = ROLE_TONES[queue.resource_type] || "role-auto";
-      const nodeEl = el("button", `node ${roleTone} workload-${queue.workload_status}`);
-      nodeEl.type = "button";
-      nodeEl.dataset.nodeId = queue.node_id;
-
-      const topRow = el("div", "node-top-row");
-      topRow.appendChild(el("span", "node-step-num", String(index + 1).padStart(2, "0")));
-      topRow.appendChild(
-        el("span", `status-pill ${WORKLOAD_TONES[queue.workload_status] || "tone-neutral"}`, queue.workload_status.toUpperCase())
-      );
-      nodeEl.appendChild(topRow);
-
-      nodeEl.appendChild(el("div", "node-label", queue.label));
-      nodeEl.appendChild(el("div", "node-id mono", queue.node_id));
-
-      // Queue & Throughput Box
-      const qBox = el("div", "node-queue-box");
-      const qRow1 = el("div", "nq-row");
-      qRow1.appendChild(el("span", null, `Queue: ${formatNumber(queue.queue_depth)}`));
-      qRow1.appendChild(el("span", "muted", `Passed: ${formatNumber(queue.passed_count)}`));
-      qBox.appendChild(qRow1);
-
-      const qRow2 = el("div", "nq-row mono");
-      if (queue.queue_depth > 0) {
-        const drainTxt = queue.estimated_drain_hours != null ? `Drain ~${formatNumber(queue.estimated_drain_hours, 1)}h` : queue.duration_label;
-        qRow2.appendChild(el("span", null, formatSgd(queue.queued_value_sgd)));
-        qRow2.appendChild(el("span", null, drainTxt));
-      } else if (queue.completed_count > 0) {
-        qRow2.appendChild(el("span", null, `Completed: ${formatNumber(queue.completed_count)}`));
-      } else {
-        qRow2.appendChild(el("span", "muted", queue.duration_label));
-      }
-      qBox.appendChild(qRow2);
-      nodeEl.appendChild(qBox);
-
-      // Mini OOP queue chips right inside the node
-      if ((queue.queued_objects || []).length > 0) {
-        const stack = el("div", "node-mini-stack");
-        queue.queued_objects.slice(0, 3).forEach((obj) => {
-          stack.appendChild(
-            el(
-              "span",
-              `mini-q-chip mono ${obj.blocking_reason ? "blocked" : obj.status === "backlog" ? "backlog" : ""}`.trim(),
-              `${obj.object_number} (${formatNumber(obj.quantity)})`
-            )
-          );
-        });
-        if (queue.queued_objects.length > 3) {
-          stack.appendChild(el("span", "mini-q-more", `+${queue.queued_objects.length - 3}`));
-        }
-        nodeEl.appendChild(stack);
-      }
-
-      const resourceText = queue.resource_type
-        ? `${humanize(queue.resource_type)} · ${formatNumber(queue.capacity_units)}u`
-        : "Automated / Wait";
-      nodeEl.appendChild(el("div", "node-resource", resourceText));
-
-      const tags = el("div", "node-tags");
-      if (queue.touches_inventory) tags.appendChild(el("span", "node-tag tag-inv", "Inventory"));
-      if (queue.has_stock_gate) tags.appendChild(el("span", "node-tag tag-wait", "Stock Gate"));
-      if ((queue.financial_effects || []).length > 0) {
-        tags.appendChild(el("span", "node-tag tag-fin", "Dr/Cr Ledger"));
-      }
-      if (tags.children.length > 0) nodeEl.appendChild(tags);
-
-      nodeEl.addEventListener("click", () => selectProcessNode(lane, queue));
-      chain.appendChild(nodeEl);
-
-      if (index < queues.length - 1) {
-        const connector = el("div", "node-connector");
-        connector.appendChild(el("span", "arrow", "→"));
-        const flowCount = queue.passed_count;
-        if (flowCount > 0) {
-          connector.appendChild(el("small", "connector-flow mono", String(flowCount)));
-        }
-        chain.appendChild(connector);
-      }
-    });
-    wrap.appendChild(chain);
-    container.appendChild(wrap);
+    if (processId && lane.process_id !== processId) continue;
+    const queue = (lane.queues || []).find((q) => q.node_id === nodeId);
+    if (queue) return { lane, queue };
   }
-
-  if (!defaultSelection && lanes[0]?.queues?.[0]) {
-    defaultSelection = { lane: lanes[0], queue: lanes[0].queues[0] };
-  }
-  if (defaultSelection) {
-    selectProcessNode(defaultSelection.lane, defaultSelection.queue);
-  }
-  applyTracedObjectHighlights();
+  return null;
 }
 
-function renderNodeDetail(lane, queue) {
-  const container = document.getElementById("node-detail");
+function renderOperationsMap() {
+  const model = state.operationModel;
+  if (!model) return;
+
+  const metaEl = document.getElementById("ops-snapshot-meta");
+  if (metaEl) {
+    const asOfText = formatAsOfDate(model.as_of_time || state.snapshotMeta?.as_of_time);
+    const snapId = (model.snapshot_id || state.snapshotMeta?.snapshot_id || "").slice(0, 8);
+    metaEl.textContent = snapId ? `As of ${asOfText} · Snapshot ${snapId}` : `As of ${asOfText}`;
+  }
+
+  const datalist = document.getElementById("ops-object-datalist");
+  if (datalist) {
+    datalist.innerHTML = "";
+    (model.objects || []).forEach((obj) => {
+      const opt = el("option");
+      opt.value = obj.object_number;
+      opt.textContent = `${obj.object_number} · ${obj.sku} · ${humanize(obj.current_node_id)}`;
+      datalist.appendChild(opt);
+    });
+  }
+
+  const lanesById = new Map((model.lanes || []).map((lane) => [lane.process_id, lane]));
+  renderFlowLane("ops-lane-o2c", lanesById.get("order_to_cash"), model);
+  renderFlowLane("ops-lane-p2p", lanesById.get("procure_to_pay"), model);
+  renderSharedResourcePools(model);
+  renderSharedInventoryPool(model);
+  scheduleDrawFlowConnectors();
+}
+
+function renderFlowLane(containerId, lane, model) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
   container.innerHTML = "";
-  container.classList.remove("muted");
+  if (!lane) return;
 
-  const header = el("div", "node-detail-header");
-  const titleWrap = el("div");
-  titleWrap.appendChild(el("p", "module-kicker", `${lane.label} · ${queue.node_id}`));
-  titleWrap.appendChild(el("h3", null, `${queue.label} — Node Queue & YAML Rules`));
-  header.appendChild(titleWrap);
-
-  const pills = el("div", "node-detail-pills");
-  pills.appendChild(
-    el("span", `status-pill ${WORKLOAD_TONES[queue.workload_status] || "tone-neutral"}`, queue.workload_status.toUpperCase())
-  );
-  pills.appendChild(
+  const header = el("div", "flow-lane-header");
+  const title = el("div", "flow-lane-title");
+  title.appendChild(el("span", null, lane.label || humanize(lane.process_id)));
+  if (lane.blocked_count > 0) {
+    title.appendChild(el("span", "status-pill tone-bad", `${formatNumber(lane.blocked_count)} blocked`));
+  }
+  header.appendChild(title);
+  header.appendChild(
     el(
-      "span",
-      "badge",
-      queue.resource_type
-        ? `${humanize(queue.resource_type)} · ${formatNumber(queue.capacity_units)} units`
-        : "No constrained resource"
+      "div",
+      "flow-lane-stats mono",
+      `${formatNumber(lane.active_in_queues)} active · ${formatNumber(lane.completed_count)} completed`
     )
   );
-  pills.appendChild(el("span", "badge", queue.duration_label));
-  header.appendChild(pills);
   container.appendChild(header);
 
-  // Full-width Active OOP Queue Table
-  const queueSection = el("section", "node-detail-card node-queue-panel");
-  const drainDesc = queue.estimated_drain_hours != null
-    ? `${formatNumber(queue.queue_depth)} queued × ${queue.duration_hours}h ÷ ${formatNumber(queue.capacity_units)} units = ~${formatNumber(queue.estimated_drain_hours, 2)}h drain`
-    : `${formatNumber(queue.queue_depth)} queued · ${formatNumber(queue.passed_count)} passed upstream · ${formatNumber(queue.completed_count)} completed`;
-  queueSection.appendChild(el("h4", null, `Active OOP Object Queue (${queue.queue_depth}) · ${drainDesc}`));
+  const track = el("div", "flow-track");
+  const queues = [...(lane.queues || [])].sort((a, b) => Number(a.step_index) - Number(b.step_index));
+  const queueById = new Map(queues.map((q) => [q.node_id, q]));
+  const maxQueue = Math.max(1, ...queues.map((q) => Number(q.queue_depth || 0)));
+  const topBottleneck = model.summary?.top_bottleneck || "";
+  const tracedObj = (model.objects || []).find((o) => o.object_number === state.tracedObjectNumber);
+  const compare = state.opsMode === "whatif" ? state.whatif.compareResult : null;
+  const playDay = state.playback.day;
 
-  if ((queue.queued_objects || []).length) {
-    const tableWrap = el("div", "scroll-table");
-    const tbl = el("table", "bi-grid-table");
-    const thead = document.createElement("thead");
-    const htr = document.createElement("tr");
-    ["Object #", "Party", "SKU", "Qty", "Amount", "Status", "Gate / Blockage", "Actions"].forEach((h) =>
-      htr.appendChild(el("th", null, h))
+  const highlightedPoolNodes = new Set();
+  if (state.highlightedPool) {
+    const pool = (model.resource_pools || []).find((p) => p.resource_type === state.highlightedPool);
+    (pool?.assigned_nodes || []).forEach((n) => highlightedPoolNodes.add(n));
+  }
+
+  queues.forEach((queue, idx) => {
+    const nodeKey = `${lane.process_id}.${queue.node_id}`;
+    const statusClass = `status-${queue.workload_status || "idle"}`;
+    const isTopBottleneck = topBottleneck === nodeKey;
+    const isSelected =
+      state.selectedInspector?.kind === "node" &&
+      state.selectedInspector.processId === lane.process_id &&
+      state.selectedInspector.nodeId === queue.node_id;
+    const isTraced =
+      tracedObj && tracedObj.process_id === lane.process_id && tracedObj.current_node_id === queue.node_id;
+    const isPoolHighlighted = highlightedPoolNodes.has(nodeKey);
+    const isInvHighlighted = state.highlightedInventory && queue.touches_inventory;
+
+    const classes = ["flow-node", statusClass];
+    if (isTopBottleneck) classes.push("top-bottleneck");
+    if (isSelected) classes.push("selected");
+    if (isTraced) classes.push("traced");
+    if (isPoolHighlighted || isInvHighlighted) classes.push("highlighted");
+
+    const nodeCard = el("div", classes.join(" "));
+    nodeCard.setAttribute("role", "button");
+    nodeCard.setAttribute("tabindex", "0");
+    nodeCard.dataset.processId = lane.process_id;
+    nodeCard.dataset.nodeId = queue.node_id;
+    nodeCard.dataset.nodeKey = nodeKey;
+    const weight = Math.min(1, Number(queue.queue_depth || 0) / maxQueue);
+    if (nodeCard.style) nodeCard.style.setProperty("--queue-weight", weight.toFixed(2));
+    nodeCard.setAttribute(
+      "aria-label",
+      `${queue.label}: ${queue.queue_depth} queued, ${queue.blocked_count || 0} blocked, status ${queue.workload_status}`
     );
-    thead.appendChild(htr);
-    tbl.appendChild(thead);
-    const tbody = document.createElement("tbody");
-    queue.queued_objects.forEach((obj) => {
-      const tr = document.createElement("tr");
-      tr.appendChild(el("td", "mono", obj.object_number));
-      tr.appendChild(el("td", null, obj.party_name));
-      tr.appendChild(el("td", "mono", obj.sku));
-      tr.appendChild(el("td", "mono", formatNumber(obj.quantity)));
-      tr.appendChild(el("td", "mono", formatSgd(obj.amount)));
-      const stTd = el("td");
-      stTd.appendChild(el("span", `status-pill ${statusPillTone(obj.status)}`, humanize(obj.status)));
-      tr.appendChild(stTd);
-      const blkTd = el("td");
-      if (obj.blocking_reason) {
-        blkTd.appendChild(el("span", "status-pill tone-bad", obj.blocking_reason));
-        if (obj.linked_pos?.length) {
-          blkTd.appendChild(el("small", "muted mono", ` (PO: ${obj.linked_pos.join(", ")})`));
-        }
-      } else if (Number(obj.overdue_hours) > 0) {
-        blkTd.appendChild(el("span", "status-pill tone-warn", `${formatNumber(obj.overdue_hours, 1)}h overdue`));
-      } else {
-        blkTd.appendChild(el("span", "muted", "Ready"));
+
+    const openSelf = () => openNodeDrawer(lane.process_id, queue.node_id);
+    nodeCard.addEventListener("click", openSelf);
+    nodeCard.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openSelf();
       }
-      tr.appendChild(blkTd);
-
-      const actTd = el("td", "row-actions-cell");
-      const traceBtn = el("button", "mini-action-btn", "Trace");
-      traceBtn.type = "button";
-      traceBtn.addEventListener("click", () => selectTracedObject(obj.object_number));
-      actTd.appendChild(traceBtn);
-      tr.appendChild(actTd);
-
-      tbody.appendChild(tr);
     });
-    tbl.appendChild(tbody);
-    tableWrap.appendChild(tbl);
-    queueSection.appendChild(tableWrap);
-  } else {
-    queueSection.appendChild(
+
+    const topRow = el("div", "flow-node-top");
+    topRow.appendChild(el("span", "flow-node-title", queue.label));
+    if (queue.has_stock_gate) {
+      const gate = el("span", "flow-node-gate", "🔒");
+      gate.title = "Stock gate: waits if inventory is insufficient";
+      topRow.appendChild(gate);
+    } else if (queue.touches_inventory) {
+      const invIcon = el("span", "flow-node-gate", "📦");
+      invIcon.title = "Touches inventory pool";
+      topRow.appendChild(invIcon);
+    }
+    nodeCard.appendChild(topRow);
+
+    const baseNodeSnap = compare ? getTimelineNodeSnapshot(compare.baseline, playDay, nodeKey) : null;
+    const altNodeSnap = compare ? getTimelineNodeSnapshot(compare.alternative, playDay, nodeKey) : null;
+    const displayedQueue = altNodeSnap ? altNodeSnap.queued : Number(queue.queue_depth || 0);
+    const displayedBlocked = altNodeSnap ? altNodeSnap.blocked : Number(queue.blocked_count || 0);
+
+    const metricsRow = el("div", "flow-node-metrics");
+    metricsRow.appendChild(el("span", "flow-node-depth mono", formatNumber(displayedQueue)));
+    if (displayedBlocked > 0) {
+      metricsRow.appendChild(el("span", "flow-node-blocked mono", `⚠ ${formatNumber(displayedBlocked)}`));
+    }
+    nodeCard.appendChild(metricsRow);
+
+    if (baseNodeSnap && altNodeSnap) {
+      const baseQ = Number(baseNodeSnap.queued);
+      const altQ = Number(altNodeSnap.queued);
+      const delta = altQ - baseQ;
+      const diffClass = delta < 0 ? "improved" : delta > 0 ? "worsened" : "";
+      const arrow = delta < 0 ? `▼${Math.abs(delta)}` : delta > 0 ? `▲${delta}` : "—";
+      nodeCard.appendChild(
+        el("div", `flow-node-diff mono ${diffClass}`.trim(), `${baseQ} → ${altQ} ${arrow}`)
+      );
+    }
+
+    const footer = el("div", "flow-node-footer");
+    footer.appendChild(
+      el("span", "flow-node-status-tag", WORKLOAD_LABELS[queue.workload_status] || queue.workload_status)
+    );
+    footer.appendChild(
       el(
-        "p",
-        "muted",
-        queue.passed_count > 0
-          ? `0 queued here now — ${formatNumber(queue.passed_count)} OOP objects already passed through this node.`
-          : queue.completed_count > 0
-            ? `${formatNumber(queue.completed_count)} OOP objects completed at this terminal node.`
-            : "No OOP objects currently queued at this node."
+        "span",
+        "flow-node-role",
+        queue.resource_type ? humanize(queue.resource_type).replace(" Staff", "") : "Auto/Wait"
       )
     );
-  }
-  container.appendChild(queueSection);
+    nodeCard.appendChild(footer);
 
-  const grid = el("div", "node-detail-grid");
+    if (state.opsMode === "whatif") {
+      if (queue.node_id === "receive_order") {
+        const addBtn = el("button", "flow-node-action", "+ Insert order");
+        addBtn.type = "button";
+        addBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openNodeDrawer(lane.process_id, queue.node_id);
+        });
+        nodeCard.appendChild(addBtn);
+      } else if (queue.node_id === "wait_for_supplier_delivery") {
+        const expBtn = el("button", "flow-node-action", "PO Lead -3d / +3d");
+        expBtn.type = "button";
+        expBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openNodeDrawer(lane.process_id, queue.node_id);
+        });
+        nodeCard.appendChild(expBtn);
+      }
+    }
 
-  // Card 1: Inputs & State Operations
-  const opsCard = el("section", "node-detail-card");
-  opsCard.appendChild(el("h4", null, "YAML Inputs & State Operations"));
-  const inputsList = (queue.inputs || []).map((i) => `${i.alias}: ${i.object_type} (${i.source})`).join(" · ");
-  opsCard.appendChild(el("p", "muted", inputsList || "None"));
-  const opsUl = el("ul", "detail-list");
-  if ((queue.operations || []).length) {
-    queue.operations.forEach((op) => {
-      const text = `${op.operation} ${op.target}` +
-        (op.value !== undefined && op.value !== null ? ` = ${op.value}` : "") +
-        (op.value_from ? ` ← ${op.value_from}` : "") +
-        (op.wait_if_insufficient ? " [waits if stock insufficient]" : "");
-      opsUl.appendChild(el("li", "mono", text));
+    track.appendChild(nodeCard);
+
+    const nextTargets = (queue.next || []).map((n) => n.target).filter((t) => queueById.has(t));
+    if (idx < queues.length - 1 || nextTargets.length > 1) {
+      const nextTargetQueue = nextTargets[0] ? queueById.get(nextTargets[0]) : queues[idx + 1];
+      const arrowWrap = el(
+        "div",
+        `flow-step-arrow ${nextTargetQueue?.workload_status === "blocked" ? "blocked-ahead" : queue.passed_count > 0 ? "flowing" : ""}`.trim()
+      );
+      arrowWrap.appendChild(el("span", null, nextTargets.length > 1 ? "⑂" : "→"));
+      if (queue.passed_count > 0 || queue.queue_depth > 0) {
+        arrowWrap.appendChild(el("span", "flow-dot"));
+      }
+      track.appendChild(arrowWrap);
+    }
+  });
+
+  container.appendChild(track);
+}
+
+function renderSharedResourcePools(model) {
+  const container = document.getElementById("ops-resource-pools");
+  if (!container) return;
+  container.innerHTML = "";
+
+  const compare = state.opsMode === "whatif" ? state.whatif.compareResult : null;
+  const playDay = state.playback.day;
+
+  (model.resource_pools || []).forEach((pool) => {
+    const isActive =
+      state.highlightedPool === pool.resource_type ||
+      (state.selectedInspector?.kind === "pool" && state.selectedInspector.resourceType === pool.resource_type);
+    const card = el("div", `resource-pool-card ${isActive ? "active" : ""}`.trim());
+    card.setAttribute("role", "button");
+    card.setAttribute("tabindex", "0");
+    card.dataset.resourceType = pool.resource_type;
+
+    const selectPool = () => {
+      state.highlightedInventory = false;
+      state.highlightedPool = pool.resource_type;
+      openPoolDrawer(pool.resource_type);
+      renderOperationsMap();
+    };
+    card.addEventListener("click", selectPool);
+    card.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        selectPool();
+      }
     });
-  } else {
-    opsUl.appendChild(el("li", "muted", "No state mutation"));
-  }
-  opsCard.appendChild(opsUl);
-  grid.appendChild(opsCard);
 
-  // Card 2: Events, Transitions & Financial Dr/Cr
-  const finCard = el("section", "node-detail-card");
-  finCard.appendChild(el("h4", null, "Events & Financial Journal Postings"));
-  const transitions = queue.next?.length
-    ? queue.next.map((item) => item.target).join(", ")
-    : "Terminal activity";
-  const flowUl = el("ul", "detail-list");
-  flowUl.appendChild(el("li", null, `Start: ${queue.on_start ? queue.on_start.event_type : "none"} · Complete: ${queue.on_complete?.event_type || "none"}`));
-  flowUl.appendChild(el("li", null, `Next: ${transitions} · Metrics: ${(queue.operational_metrics || []).join(", ") || "none"}`));
-  finCard.appendChild(flowUl);
+    const baseCap = Number(pool.capacity_units || 0);
+    const effCap = getEffectivePoolCapacity(pool);
+    const delta = effCap - baseCap;
+
+    const head = el("div", "pool-card-head");
+    head.appendChild(el("span", null, humanize(pool.resource_type)));
+    const capLabel =
+      delta !== 0
+        ? `${effCap} (${delta > 0 ? `+${delta}` : delta})`
+        : `${formatNumber(effCap)} staff`;
+    head.appendChild(el("span", "mono", capLabel));
+    card.appendChild(head);
+
+    const simPoolSnap = compare ? getTimelinePoolSnapshot(compare.alternative, playDay, pool.resource_type) : null;
+    let loadPct = 0;
+    if (simPoolSnap && simPoolSnap.capacity > 0) {
+      loadPct = Math.min(100, Math.round((simPoolSnap.busy / simPoolSnap.capacity) * 100));
+    } else if (pool.estimated_drain_hours != null) {
+      loadPct = Math.min(100, Math.max(pool.queued_objects > 0 ? 12 : 0, Math.round(Number(pool.estimated_drain_hours) * 12)));
+    }
+
+    const bar = el("div", "pool-load-bar");
+    const fill = el(
+      "div",
+      `pool-load-fill ${pool.blocked_objects > 0 || loadPct >= 90 ? "bad" : loadPct >= 55 ? "warn" : ""}`.trim()
+    );
+    if (fill.style) fill.style.width = `${loadPct}%`;
+    bar.appendChild(fill);
+    card.appendChild(bar);
+
+    const meta = el("div", "pool-card-meta mono");
+    const drainText =
+      simPoolSnap
+        ? `${simPoolSnap.busy}/${simPoolSnap.capacity} busy`
+        : pool.estimated_drain_hours != null
+          ? `~${formatNumber(pool.estimated_drain_hours, 1)}h drain`
+          : "0h";
+    meta.appendChild(el("span", null, `${formatNumber(pool.queued_objects)} queued`));
+    meta.appendChild(el("span", null, drainText));
+    card.appendChild(meta);
+
+    if (state.opsMode === "whatif") {
+      const stepper = el("div", "pool-stepper");
+      const minusBtn = el("button", null, "−");
+      minusBtn.type = "button";
+      minusBtn.ariaLabel = `Decrease ${humanize(pool.resource_type)} by 1`;
+      minusBtn.disabled = effCap <= 1;
+      minusBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        adjustPoolCapacity(pool.resource_type, -1);
+      });
+
+      const plusBtn = el("button", null, "+");
+      plusBtn.type = "button";
+      plusBtn.ariaLabel = `Increase ${humanize(pool.resource_type)} by 1`;
+      plusBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        adjustPoolCapacity(pool.resource_type, 1);
+      });
+
+      stepper.appendChild(minusBtn);
+      stepper.appendChild(el("span", "mono", `${effCap}`));
+      stepper.appendChild(plusBtn);
+      card.appendChild(stepper);
+    }
+
+    container.appendChild(card);
+  });
+}
+
+function renderSharedInventoryPool(model) {
+  const container = document.getElementById("ops-inventory-pool");
+  if (!container) return;
+  container.innerHTML = "";
+
+  const items = model.inventory_pool || [];
+  let shortage = 0;
+  let low = 0;
+  let healthy = 0;
+  items.forEach((item) => {
+    if (item.status === "shortage") shortage += 1;
+    else if (item.status === "low") low += 1;
+    else healthy += 1;
+  });
+
+  const isActive = state.highlightedInventory || state.selectedInspector?.kind === "inventory";
+  const card = el("div", `inventory-pool-card ${isActive ? "active" : ""}`.trim());
+  card.setAttribute("role", "button");
+  card.setAttribute("tabindex", "0");
+  card.dataset.poolKind = "inventory";
+
+  const openInv = () => {
+    state.highlightedPool = null;
+    state.highlightedInventory = true;
+    openInventoryDrawer();
+    renderOperationsMap();
+  };
+  card.addEventListener("click", openInv);
+  card.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      openInv();
+    }
+  });
+
+  const head = el("div", "pool-card-head");
+  head.appendChild(el("span", null, "Inventory Pool"));
+  head.appendChild(el("span", "mono", `${items.length} SKUs`));
+  card.appendChild(head);
+
+  const counts = el("div", "inventory-counts-row");
+  counts.appendChild(el("span", "inv-pill shortage", `${shortage} shortage`));
+  counts.appendChild(el("span", "inv-pill low", `${low} low`));
+  counts.appendChild(el("span", "inv-pill healthy", `${healthy} healthy`));
+  card.appendChild(counts);
+
+  card.appendChild(
+    el("div", "pool-card-meta", "Links Allocate/Ship (O2C) ↔ Receive Goods (P2P)")
+  );
+  container.appendChild(card);
+}
+
+function scheduleDrawFlowConnectors() {
+  if (typeof window?.requestAnimationFrame === "function") {
+    window.requestAnimationFrame(drawFlowConnectors);
+  }
+}
+
+function drawFlowConnectors() {
+  const svg = document.getElementById("ops-flow-svg");
+  const canvas = document.getElementById("ops-flow-canvas");
+  if (!svg || !canvas || typeof canvas.getBoundingClientRect !== "function") return;
+  svg.innerHTML = "";
+  const canvasRect = canvas.getBoundingClientRect();
+  if (!canvasRect.width || !canvasRect.height) return;
+  svg.setAttribute("viewBox", `0 0 ${canvasRect.width} ${canvasRect.height}`);
+
+  const model = state.operationModel;
+  if (!model) return;
+
+  const nodeElMap = new Map();
+  document.querySelectorAll(".flow-node[data-node-key]").forEach((nodeEl) => {
+    nodeElMap.set(nodeEl.dataset.nodeKey, nodeEl);
+  });
+
+  const drawPath = (fromEl, toEl, cls) => {
+    if (!fromEl || !toEl || typeof fromEl.getBoundingClientRect !== "function") return;
+    const a = fromEl.getBoundingClientRect();
+    const b = toEl.getBoundingClientRect();
+    const x1 = a.left + a.width / 2 - canvasRect.left;
+    const y1 = a.top + a.height / 2 - canvasRect.top;
+    const x2 = b.left + b.width / 2 - canvasRect.left;
+    const y2 = b.top + b.height / 2 - canvasRect.top;
+    const midY = (y1 + y2) / 2;
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`);
+    path.setAttribute("class", cls);
+    svg.appendChild(path);
+  };
+
+  (model.resource_pools || []).forEach((pool) => {
+    const poolEl = document.querySelector(`.resource-pool-card[data-resource-type="${pool.resource_type}"]`);
+    const isActive = state.highlightedPool === pool.resource_type;
+    (pool.assigned_nodes || []).forEach((nodeKey) => {
+      const nodeEl = nodeElMap.get(nodeKey);
+      if (isActive) {
+        drawPath(poolEl, nodeEl, "flow-connector-line active");
+      } else {
+        drawPath(poolEl, nodeEl, "flow-connector-line");
+      }
+    });
+  });
+
+  const invEl = document.querySelector('.inventory-pool-card[data-pool-kind="inventory"]');
+  const invCls = state.highlightedInventory ? "flow-connector-line inventory-line active" : "flow-connector-line inventory-line";
+  (model.lanes || []).forEach((lane) => {
+    (lane.queues || []).forEach((q) => {
+      if (q.touches_inventory) {
+        drawPath(invEl, nodeElMap.get(`${lane.process_id}.${q.node_id}`), invCls);
+      }
+    });
+  });
+}
+
+function setDrawerShell(kicker, title, subtitle) {
+  const workspaceBody = document.querySelector(".ops-workspace-body");
+  const drawer = document.getElementById("ops-inspector-drawer");
+  if (drawer) drawer.hidden = false;
+  if (workspaceBody?.classList) workspaceBody.classList.add("drawer-open");
+  const kEl = document.getElementById("ops-drawer-kicker");
+  const tEl = document.getElementById("ops-drawer-title");
+  const sEl = document.getElementById("ops-drawer-subtitle");
+  if (kEl) kEl.textContent = kicker;
+  if (tEl) tEl.textContent = title;
+  if (sEl) sEl.textContent = subtitle;
+  const body = document.getElementById("ops-drawer-body");
+  if (body) body.innerHTML = "";
+  return body;
+}
+
+function closeInspectorDrawer() {
+  state.selectedInspector = null;
+  state.highlightedPool = null;
+  state.highlightedInventory = false;
+  const drawer = document.getElementById("ops-inspector-drawer");
+  const workspaceBody = document.querySelector(".ops-workspace-body");
+  if (drawer) drawer.hidden = true;
+  if (workspaceBody?.classList) workspaceBody.classList.remove("drawer-open");
+  renderOperationsMap();
+}
+
+function openNodeDrawer(processId, nodeId) {
+  const found = findLaneAndQueue(processId, nodeId);
+  if (!found) return;
+  const { lane, queue } = found;
+  state.selectedInspector = { kind: "node", processId, nodeId };
+  state.highlightedPool = queue.resource_type || null;
+  state.highlightedInventory = Boolean(queue.touches_inventory);
+
+  const body = setDrawerShell(
+    `${lane.label} · ${queue.node_id}`,
+    queue.label,
+    `${WORKLOAD_LABELS[queue.workload_status] || queue.workload_status} · ${queue.resource_type ? humanize(queue.resource_type) : "Automated / Wait"}`
+  );
+  if (!body) return;
+
+  const stats = el("div", "drawer-stat-grid");
+  const drainStr = queue.estimated_drain_hours != null ? `${formatNumber(queue.estimated_drain_hours, 2)}h` : queue.duration_label;
+  [
+    ["Queued orders", formatNumber(queue.queue_depth)],
+    ["Blocked", formatNumber(queue.blocked_count || 0)],
+    ["Passed / Completed", `${formatNumber(queue.passed_count)} / ${formatNumber(queue.completed_count)}`],
+    ["Estimated drain", drainStr],
+  ].forEach(([label, value]) => {
+    const box = el("div", "drawer-stat");
+    box.appendChild(el("small", null, label));
+    box.appendChild(el("strong", "mono", value));
+    stats.appendChild(box);
+  });
+  body.appendChild(stats);
+
+  if (state.opsMode === "whatif") {
+    if (queue.node_id === "receive_order") {
+      body.appendChild(buildOrderArrivalForm());
+    } else if (queue.node_id === "wait_for_supplier_delivery") {
+      body.appendChild(buildSupplierDelayForm());
+    }
+    if (queue.duration_kind === "fixed" || queue.duration_kind === "parameter") {
+      body.appendChild(buildStepDurationForm(lane, queue));
+    }
+  }
+
+  const orders = (state.operationModel?.objects || []).filter(
+    (o) => o.process_id === lane.process_id && o.current_node_id === queue.node_id
+  );
+  body.appendChild(el("h4", null, `Orders at this node (${orders.length})`));
+
+  if (orders.length) {
+    const list = el("div", "drawer-order-list");
+    orders.slice(0, 60).forEach((obj) => {
+      const card = el("div", `drawer-order-item ${obj.object_number === state.tracedObjectNumber ? "traced" : ""}`.trim());
+      const head = el("div", "drawer-order-head");
+      head.appendChild(el("span", "mono", obj.object_number));
+      head.appendChild(el("span", `status-pill ${statusPillTone(obj.status)}`, humanize(obj.status)));
+      card.appendChild(head);
+      card.appendChild(
+        el(
+          "div",
+          "muted",
+          `${obj.party_name} · ${obj.sku} × ${formatNumber(obj.quantity)} · ${formatSgd(obj.amount)}`
+        )
+      );
+      if (obj.blocking_reason) {
+        card.appendChild(el("div", "drawer-blocking-reason", obj.blocking_reason));
+        if (obj.linked_pos?.length) {
+          card.appendChild(el("div", "mono muted", `Linked POs: ${obj.linked_pos.join(", ")}`));
+        }
+      }
+      list.appendChild(card);
+    });
+    if (orders.length > 60) {
+      list.appendChild(el("p", "muted", `Showing first 60 of ${orders.length} orders at this step.`));
+    }
+    body.appendChild(list);
+  } else {
+    body.appendChild(el("p", "muted", "No orders currently sitting at this node."));
+  }
+
+  const yamlDetails = el("details");
+  yamlDetails.appendChild(el("summary", null, "YAML operations & Dr/Cr accounting"));
+  const opsList = el("ul", "detail-list");
+  (queue.operations || []).forEach((op) => {
+    const text =
+      `${op.operation} ${op.target}` +
+      (op.value !== undefined && op.value !== null ? ` = ${op.value}` : "") +
+      (op.value_from ? ` ← ${op.value_from}` : "") +
+      (op.wait_if_insufficient ? " [stock gate]" : "");
+    opsList.appendChild(el("li", "mono", text));
+  });
+  if (!opsList.children.length) opsList.appendChild(el("li", "muted", "No state mutations"));
+  yamlDetails.appendChild(opsList);
+
   if ((queue.financial_effects || []).length) {
     const finList = el("div", "fin-postings");
     queue.financial_effects.forEach((fx) => {
@@ -537,11 +681,319 @@ function renderNodeDetail(lane, queue) {
       row.appendChild(el("span", "fin-cr", `Cr ${humanize(fx.credit_account)}`));
       finList.appendChild(row);
     });
-    finCard.appendChild(finList);
+    yamlDetails.appendChild(finList);
   }
-  grid.appendChild(finCard);
+  body.appendChild(yamlDetails);
+  renderOperationsMap();
+}
 
-  container.appendChild(grid);
+function openPoolDrawer(resourceType) {
+  const pool = (state.operationModel?.resource_pools || []).find((p) => p.resource_type === resourceType);
+  if (!pool) return;
+  state.selectedInspector = { kind: "pool", resourceType };
+  const effCap = getEffectivePoolCapacity(pool);
+  const body = setDrawerShell(
+    "SHARED RESOURCE POOL",
+    humanize(resourceType),
+    `Capacity: ${effCap} staff · Serves ${(pool.assigned_nodes || []).length} process steps`
+  );
+  if (!body) return;
+
+  const stats = el("div", "drawer-stat-grid");
+  [
+    ["Base capacity", formatNumber(pool.capacity_units)],
+    ["Queued objects", formatNumber(pool.queued_objects)],
+    ["Queued work", `${formatNumber(pool.queued_work_hours, 1)}h`],
+    ["Estimated drain", pool.estimated_drain_hours != null ? `${formatNumber(pool.estimated_drain_hours, 1)}h` : "—"],
+  ].forEach(([label, value]) => {
+    const box = el("div", "drawer-stat");
+    box.appendChild(el("small", null, label));
+    box.appendChild(el("strong", "mono", value));
+    stats.appendChild(box);
+  });
+  body.appendChild(stats);
+
+  if (state.opsMode === "whatif") {
+    const form = el("div", "drawer-inline-form");
+    form.appendChild(el("h4", null, "What-if Staffing Adjustment"));
+    const row = el("div", "drawer-inline-row");
+    const minus = el("button", null, "−1 Staff");
+    minus.type = "button";
+    minus.disabled = effCap <= 1;
+    minus.addEventListener("click", () => adjustPoolCapacity(resourceType, -1));
+    const plus = el("button", null, "+1 Staff");
+    plus.type = "button";
+    plus.addEventListener("click", () => adjustPoolCapacity(resourceType, 1));
+    row.appendChild(minus);
+    row.appendChild(plus);
+    row.appendChild(el("span", "mono", `Current: ${effCap}`));
+    form.appendChild(row);
+    body.appendChild(form);
+  }
+
+  body.appendChild(el("h4", null, "Assigned Process Nodes"));
+  const list = el("div", "drawer-order-list");
+  (pool.assigned_nodes || []).forEach((nodeKey) => {
+    const [pid, nid] = nodeKey.split(".");
+    const found = findLaneAndQueue(pid, nid);
+    const btn = el("button", "drawer-order-item");
+    btn.type = "button";
+    btn.appendChild(el("strong", null, found ? `${found.lane.label}: ${found.queue.label}` : nodeKey));
+    if (found) {
+      btn.appendChild(
+        el("span", "mono muted", `${formatNumber(found.queue.queue_depth)} queued · ${found.queue.workload_status}`)
+      );
+    }
+    btn.addEventListener("click", () => openNodeDrawer(pid, nid));
+    list.appendChild(btn);
+  });
+  body.appendChild(list);
+}
+
+function openInventoryDrawer() {
+  const model = state.operationModel;
+  if (!model) return;
+  state.selectedInspector = { kind: "inventory" };
+  const items = [...(model.inventory_pool || [])].sort((a, b) => Number(a.net_after_queue) - Number(b.net_after_queue));
+  const shortageCount = items.filter((i) => i.status === "shortage").length;
+  const lowCount = items.filter((i) => i.status === "low").length;
+
+  const body = setDrawerShell(
+    "SHARED INVENTORY POOL",
+    "Stock Positions & Replenishment",
+    `${items.length} SKUs · ${shortageCount} shortage · ${lowCount} low`
+  );
+  if (!body) return;
+
+  const list = el("div", "drawer-order-list");
+  items.forEach((item) => {
+    const card = el("div", "drawer-order-item");
+    const head = el("div", "drawer-order-head");
+    head.appendChild(el("span", "mono", `${item.sku} · ${item.item_name}`));
+    const tone = item.status === "shortage" ? "tone-bad" : item.status === "low" ? "tone-warn" : "tone-good";
+    head.appendChild(el("span", `status-pill ${tone}`, humanize(item.status)));
+    card.appendChild(head);
+
+    card.appendChild(
+      el(
+        "div",
+        "mono muted",
+        `On hand ${formatNumber(item.on_hand)} · Demand ${formatNumber(item.queued_o2c_demand)} · Net ${formatNumber(item.net_after_queue)} · Inbound PO ${formatNumber(item.incoming_p2p_qty)}`
+      )
+    );
+    if (item.linked_pos?.length) {
+      card.appendChild(el("div", "mono muted", `Linked POs: ${item.linked_pos.join(", ")}`));
+    }
+
+    if (state.opsMode === "whatif") {
+      const row = el("div", "drawer-inline-row");
+      const qtyInput = document.createElement("input");
+      qtyInput.type = "number";
+      qtyInput.min = "1";
+      qtyInput.value = String(Math.max(10, Math.abs(Math.round(Number(item.net_after_queue || 10)))));
+      qtyInput.style.width = "70px";
+      qtyInput.ariaLabel = `Restock quantity for ${item.sku}`;
+      const dayInput = document.createElement("input");
+      dayInput.type = "number";
+      dayInput.min = "0";
+      dayInput.step = "1";
+      dayInput.value = "1";
+      dayInput.style.width = "55px";
+      dayInput.ariaLabel = `Arrival day for ${item.sku}`;
+      const btn = el("button", null, "Restock");
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        const qty = Number(qtyInput.value);
+        const day = Number(dayInput.value || 0);
+        if (qty > 0) {
+          addWhatIfChange({
+            event_type: "inventory_replenishment",
+            effective_day: day,
+            sku: item.sku,
+            quantity: qty,
+            label: `Restock ${item.sku} +${qty} · Day ${day}`,
+          });
+        }
+      });
+      row.appendChild(el("span", "muted", "Qty"));
+      row.appendChild(qtyInput);
+      row.appendChild(el("span", "muted", "Day"));
+      row.appendChild(dayInput);
+      row.appendChild(btn);
+      card.appendChild(row);
+    }
+
+    list.appendChild(card);
+  });
+  body.appendChild(list);
+}
+
+function buildOrderArrivalForm() {
+  const box = el("div", "drawer-inline-form");
+  box.appendChild(el("h4", null, "Insert What-if Sales Order"));
+  const inv = state.operationModel?.inventory_pool || [];
+  const row1 = el("div", "drawer-inline-row");
+  const skuSelect = document.createElement("select");
+  inv.forEach((item) => {
+    const opt = document.createElement("option");
+    opt.value = item.sku;
+    opt.textContent = `${item.sku} (${item.item_name})`;
+    skuSelect.appendChild(opt);
+  });
+  const qtyInput = document.createElement("input");
+  qtyInput.type = "number";
+  qtyInput.min = "1";
+  qtyInput.value = "5";
+  qtyInput.placeholder = "Qty";
+  qtyInput.style.width = "68px";
+  const priceInput = document.createElement("input");
+  priceInput.type = "number";
+  priceInput.min = "0.01";
+  priceInput.step = "0.01";
+  priceInput.placeholder = "Unit SGD (opt)";
+  priceInput.style.width = "105px";
+  const dayInput = document.createElement("input");
+  dayInput.type = "number";
+  dayInput.min = "0";
+  dayInput.value = "0";
+  dayInput.style.width = "58px";
+  const addBtn = el("button", null, "Insert order");
+  addBtn.type = "button";
+  addBtn.addEventListener("click", () => {
+    const sku = skuSelect.value;
+    const qty = Number(qtyInput.value);
+    const day = Number(dayInput.value || 0);
+    if (!sku || qty <= 0) return;
+    const change = {
+      event_type: "order_arrival",
+      effective_day: day,
+      sku,
+      quantity: qty,
+      priority: 1,
+      label: `Order ${sku} × ${qty} · Day ${day}`,
+    };
+    if (priceInput.value.trim()) change.unit_price = priceInput.value.trim();
+    addWhatIfChange(change);
+  });
+  row1.appendChild(skuSelect);
+  row1.appendChild(qtyInput);
+  row1.appendChild(priceInput);
+  row1.appendChild(el("span", "muted", "Day"));
+  row1.appendChild(dayInput);
+  row1.appendChild(addBtn);
+  box.appendChild(row1);
+  return box;
+}
+
+/**
+ * What-if: change how many hours one unit of work takes at this step (for payment steps this is
+ * the payment delay / terms). Sent as an activity_duration_changed scenario event.
+ */
+function buildStepDurationForm(lane, queue) {
+  const box = el("div", "drawer-inline-form");
+  box.appendChild(el("h4", null, "Change Step Duration"));
+  const row = el("div", "drawer-inline-row");
+  const hoursInput = document.createElement("input");
+  hoursInput.type = "number";
+  hoursInput.step = "0.25";
+  hoursInput.min = "0.25";
+  hoursInput.value = String(Number(queue.duration_hours || 1));
+  hoursInput.style.width = "80px";
+  hoursInput.setAttribute("aria-label", `Hours per order at ${queue.label}`);
+  const dayInput = document.createElement("input");
+  dayInput.type = "number";
+  dayInput.step = "1";
+  dayInput.min = "0";
+  dayInput.value = "0";
+  dayInput.style.width = "56px";
+  dayInput.setAttribute("aria-label", "From day");
+  const btn = el("button", null, "Apply");
+  btn.type = "button";
+  btn.addEventListener("click", () => {
+    const hours = Number(hoursInput.value);
+    const day = Math.max(0, Number(dayInput.value) || 0);
+    if (!(hours > 0)) return;
+    state.whatif.changes = state.whatif.changes.filter(
+      (c) => !(c.event_type === "activity_duration_changed" && c.process_id === lane.process_id && c.activity_id === queue.node_id)
+    );
+    addWhatIfChange({
+      event_type: "activity_duration_changed",
+      effective_day: day,
+      process_id: lane.process_id,
+      activity_id: queue.node_id,
+      hours,
+      label: `${queue.label} ${formatNumber(hours, 2)}h${day ? ` · Day ${day}` : ""}`,
+    });
+  });
+  row.appendChild(hoursInput);
+  row.appendChild(el("span", "muted", `h per order (now ${queue.duration_label || "—"}) from day`));
+  row.appendChild(dayInput);
+  row.appendChild(btn);
+  box.appendChild(row);
+  return box;
+}
+
+function buildSupplierDelayForm() {
+  const box = el("div", "drawer-inline-form");
+  box.appendChild(el("h4", null, "Adjust Supplier Delivery Lead Time"));
+  const openPos = (state.operationModel?.objects || []).filter(
+    (o) => o.object_type === "purchase_order" && !o.completed
+  );
+  const row = el("div", "drawer-inline-row");
+  const poSelect = document.createElement("select");
+  const anyOpt = document.createElement("option");
+  anyOpt.value = "";
+  anyOpt.textContent = "Next open PO";
+  poSelect.appendChild(anyOpt);
+  openPos.forEach((po) => {
+    const opt = document.createElement("option");
+    opt.value = po.object_number;
+    opt.textContent = `${po.object_number} (${po.sku})`;
+    poSelect.appendChild(opt);
+  });
+  const daysInput = document.createElement("input");
+  daysInput.type = "number";
+  daysInput.step = "1";
+  daysInput.value = "-3";
+  daysInput.style.width = "64px";
+  const btn = el("button", null, "Apply days");
+  btn.type = "button";
+  btn.addEventListener("click", () => {
+    const delta = Number(daysInput.value);
+    if (!delta) return;
+    const po = poSelect.value || null;
+    addWhatIfChange({
+      event_type: "supplier_delivery_delayed",
+      effective_day: 0,
+      days_delta: delta,
+      purchase_order_number: po,
+      label: `${po || "Next PO"} ${delta < 0 ? `${delta}d (expedite)` : `+${delta}d (delay)`}`,
+    });
+  });
+  row.appendChild(poSelect);
+  row.appendChild(daysInput);
+  row.appendChild(el("span", "muted", "days"));
+  row.appendChild(btn);
+  box.appendChild(row);
+  return box;
+}
+
+function selectTracedObject(objectNumber) {
+  state.tracedObjectNumber = objectNumber || null;
+  const clearBtn = document.getElementById("ops-object-clear");
+  if (clearBtn) clearBtn.hidden = !state.tracedObjectNumber;
+  const obj = (state.operationModel?.objects || []).find((o) => o.object_number === objectNumber);
+  if (obj) {
+    openNodeDrawer(obj.process_id, obj.current_node_id);
+  } else {
+    renderOperationsMap();
+  }
+}
+
+function renderProcesses(processesPayload, operationModel) {
+  state.processes = processesPayload?.processes || [];
+  state.operationModel = operationModel || null;
+  renderOperationsMap();
 }
 
 // ---- Power BI Data Explorer & Full Table Management -------------------------
@@ -893,18 +1345,13 @@ async function loadReference() {
     api("/api/v1/operation-model"),
   ]);
   state.dataSchemas = schemas;
+  state.snapshotMeta = {
+    snapshot_id: snapshot.manifest.snapshot_id,
+    as_of_time: snapshot.manifest.as_of_time,
+  };
   renderUploadGuide();
   renderDataExplorer(tables);
   renderProcesses(processes, opModel);
-
-  const itemsTable = (tables.tables || []).find((t) => t.id === "items");
-  const firstSku = itemsTable?.rows?.[0]?.sku;
-  if (firstSku) {
-    EVENT_FIELDS.order_arrival[0].value = firstSku;
-    if (!document.getElementById("field-sku")?.dataset.dirty) {
-      renderEventFields();
-    }
-  }
 
   const summary = document.getElementById("snapshot-summary");
   const source = snapshot.source_manifest || {};
@@ -925,434 +1372,395 @@ async function loadReference() {
     `process hash ${processes.content_hash.slice(0, 12)}…`;
 }
 
-// ---- Scenario builder (Task 8) ----------------------------------------------
+// ---- Inline What-if Mode & Timeline Playback --------------------------------
 
-const EVENT_FIELDS = {
-  order_arrival: [
-    { id: "sku", label: "Known SKU", value: "WB-H098" },
-    { id: "quantity", label: "Quantity", value: "5" },
-    { id: "unit_price", label: "Unit price (optional)", value: "" },
-    { id: "priority", label: "Priority", value: "0", type: "number" },
-  ],
-  resource_capacity_changed: [
-    { id: "resource_type", label: "Resource type", value: "warehouse_staff" },
-    { id: "capacity_delta", label: "Capacity delta", value: "1", type: "number" },
-  ],
-  supplier_delivery_delayed: [
-    { id: "days_delta", label: "Days delta", value: "-3" },
-    { id: "purchase_order_number", label: "PO number (optional)", value: "" },
-  ],
-};
+function setOperationsMode(mode) {
+  state.opsMode = mode === "whatif" ? "whatif" : "actual";
+  const isWhatIf = state.opsMode === "whatif";
 
-function renderEventFields() {
-  const type = document.getElementById("event-type").value;
-  const container = document.getElementById("event-fields");
-  container.innerHTML = "";
-  for (const field of EVENT_FIELDS[type]) {
-    const label = el("label", null, field.label);
-    const input = document.createElement("input");
-    input.id = `field-${field.id}`;
-    input.value = field.value;
-    if (field.type) input.type = field.type;
-    label.appendChild(input);
-    container.appendChild(label);
-  }
-}
+  document.querySelectorAll("[data-ops-mode]").forEach((btn) => {
+    const active = btn.dataset.opsMode === state.opsMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
 
-function collectEventPayload() {
-  const type = document.getElementById("event-type").value;
-  const payload = {
-    event_type: type,
-    effective_day: document.getElementById("event-day").value.trim(),
-  };
-  for (const field of EVENT_FIELDS[type]) {
-    const value = document.getElementById(`field-${field.id}`).value.trim();
-    if (value === "") continue;
-    if (field.id === "priority" || field.id === "capacity_delta") {
-      payload[field.id] = Number(value);
-    } else {
-      payload[field.id] = value;
+  const bar = document.getElementById("whatif-bar");
+  const kpiStrip = document.getElementById("whatif-kpi-strip");
+  const zeroNotice = document.getElementById("whatif-zero-impact");
+  const playBar = document.getElementById("ops-playback-bar");
+
+  if (bar) bar.hidden = !isWhatIf;
+  if (!isWhatIf) {
+    stopPlayback();
+    if (kpiStrip) kpiStrip.hidden = true;
+    if (zeroNotice) zeroNotice.hidden = true;
+    if (playBar) playBar.hidden = true;
+  } else {
+    renderWhatIfChangeChips();
+    if (state.whatif.compareResult) {
+      if (kpiStrip) kpiStrip.hidden = false;
+      if (playBar) playBar.hidden = false;
     }
   }
-  return payload;
+
+  renderOperationsMap();
+  if (state.selectedInspector?.kind === "node") {
+    openNodeDrawer(state.selectedInspector.processId, state.selectedInspector.nodeId);
+  } else if (state.selectedInspector?.kind === "pool") {
+    openPoolDrawer(state.selectedInspector.resourceType);
+  } else if (state.selectedInspector?.kind === "inventory") {
+    openInventoryDrawer();
+  }
 }
 
-function renderEvents() {
-  const list = document.getElementById("event-list");
-  list.innerHTML = "";
-  state.events.forEach((event) => {
-    list.appendChild(
-      el("li", null, `${event.event_type} · ${JSON.stringify(event.payload)}`)
-    );
+function adjustPoolCapacity(resourceType, delta) {
+  const pool = (state.operationModel?.resource_pools || []).find((p) => p.resource_type === resourceType);
+  if (!pool) return;
+  const baseCap = Number(pool.capacity_units || 1);
+  const existingIdx = state.whatif.changes.findIndex(
+    (c) => c.event_type === "resource_capacity_changed" && c.resource_type === resourceType && Number(c.effective_day) === 0
+  );
+  const currentDelta = existingIdx >= 0 ? Number(state.whatif.changes[existingIdx].capacity_delta) : 0;
+  const nextDelta = currentDelta + delta;
+  if (baseCap + nextDelta < 1) return;
+
+  if (nextDelta === 0 && existingIdx >= 0) {
+    state.whatif.changes.splice(existingIdx, 1);
+  } else if (existingIdx >= 0) {
+    const item = state.whatif.changes[existingIdx];
+    item.capacity_delta = nextDelta;
+    item.label = `${humanize(resourceType)} ${nextDelta > 0 ? `+${nextDelta}` : nextDelta} · Day 0`;
+  } else {
+    state.whatif.changes.push({
+      id: state.whatif.nextChangeId++,
+      event_type: "resource_capacity_changed",
+      effective_day: 0,
+      resource_type: resourceType,
+      capacity_delta: nextDelta,
+      label: `${humanize(resourceType)} ${nextDelta > 0 ? `+${nextDelta}` : nextDelta} · Day 0`,
+    });
+  }
+
+  renderWhatIfChangeChips();
+  renderOperationsMap();
+  if (state.selectedInspector?.kind === "pool" && state.selectedInspector.resourceType === resourceType) {
+    openPoolDrawer(resourceType);
+  }
+}
+
+function addWhatIfChange(change) {
+  if (change.event_type === "resource_capacity_changed" && Number(change.effective_day || 0) === 0) {
+    adjustPoolCapacity(change.resource_type, Number(change.capacity_delta));
+    return;
+  }
+  state.whatif.changes.push({
+    id: state.whatif.nextChangeId++,
+    ...change,
+    effective_day: Number(change.effective_day || 0),
   });
+  renderWhatIfChangeChips();
 }
 
-function updateScenarioStepper() {
-  const stepper = document.getElementById("scenario-stepper");
-  if (!stepper) return;
-  const chips = {
-    baseline: stepper.querySelector('[data-step="baseline"]'),
-    events: stepper.querySelector('[data-step="events"]'),
-    compare: stepper.querySelector('[data-step="compare"]'),
-  };
-  const hasSession = Boolean(state.sessionId);
-  const hasAlternative = Boolean(state.baselineSessionId);
-  const hasCompare = Boolean(document.getElementById("comparison-table")?.querySelector("table"));
-
-  if (chips.baseline) {
-    chips.baseline.classList.toggle("done", hasSession);
-    chips.baseline.classList.toggle("active", !hasSession || (!hasAlternative && !state.lastRun));
-  }
-  if (chips.events) {
-    chips.events.classList.toggle("done", hasAlternative || state.events.length > 0);
-    chips.events.classList.toggle("active", hasSession && (hasAlternative || Boolean(state.lastRun)) && !hasCompare);
-  }
-  if (chips.compare) {
-    chips.compare.classList.toggle("done", hasCompare);
-    chips.compare.classList.toggle("active", hasAlternative && !hasCompare);
+function removeWhatIfChange(id) {
+  state.whatif.changes = state.whatif.changes.filter((c) => c.id !== id);
+  renderWhatIfChangeChips();
+  renderOperationsMap();
+  if (state.selectedInspector?.kind === "pool") {
+    openPoolDrawer(state.selectedInspector.resourceType);
   }
 }
 
-function resetScenarioLab() {
+function resetWhatIf() {
   stopPlayback();
-  state.sessionId = null;
-  state.baselineSessionId = null;
-  state.baselineRunId = null;
-  state.lastRun = null;
-  state.events = [];
-  state.playback = { timer: null, index: 0, trace: [], hours: [] };
-  const eventForm = document.getElementById("event-form");
-  const runForm = document.getElementById("run-form");
-  if (eventForm) eventForm.hidden = true;
-  if (runForm) runForm.hidden = true;
-  const info = document.getElementById("session-info");
-  if (info) info.textContent = "No active session yet — click a 1-click template above or Create session.";
-  const setBaseline = document.getElementById("set-baseline");
-  const runCompare = document.getElementById("run-compare");
-  if (setBaseline) setBaseline.disabled = true;
-  if (runCompare) runCompare.disabled = true;
-  ["comparison-table", "run-metrics", "utilization", "audit-evidence", "trace-table", "accounting-table"].forEach((id) => {
+  state.whatif.changes = [];
+  state.whatif.baselineSessionId = null;
+  state.whatif.altSessionId = null;
+  state.whatif.compareResult = null;
+  state.whatif.auditLoadedRunId = null;
+  state.playback.day = 0;
+  state.playback.maxDay = 0;
+
+  const kpiStrip = document.getElementById("whatif-kpi-strip");
+  const zeroNotice = document.getElementById("whatif-zero-impact");
+  const playBar = document.getElementById("ops-playback-bar");
+  const auditDrawer = document.getElementById("ops-audit-drawer");
+  if (kpiStrip) {
+    kpiStrip.innerHTML = "";
+    kpiStrip.hidden = true;
+  }
+  if (zeroNotice) {
+    zeroNotice.textContent = "";
+    zeroNotice.hidden = true;
+  }
+  if (playBar) playBar.hidden = true;
+  if (auditDrawer) auditDrawer.open = false;
+  ["audit-evidence", "trace-table", "accounting-table"].forEach((id) => {
     const node = document.getElementById(id);
     if (node) node.textContent = "";
   });
-  const spotlight = document.getElementById("playback-spotlight");
-  if (spotlight) spotlight.textContent = "Run any simulation above to inspect step-by-step events, resource utilization, and accounting impacts.";
-  const clock = document.getElementById("clock");
-  if (clock) clock.textContent = "hour 0";
+
+  renderWhatIfChangeChips();
+  renderOperationsMap();
+}
+
+function renderWhatIfChangeChips() {
+  const container = document.getElementById("whatif-change-chips");
+  if (!container) return;
+  container.innerHTML = "";
+  if (!state.whatif.changes.length) {
+    container.appendChild(
+      el("span", "muted", "Adjust staffing (+/−), step durations, inventory restock, supplier lead time, or insert orders on the map.")
+    );
+    return;
+  }
+  state.whatif.changes.forEach((change) => {
+    const chip = el("span", "whatif-chip");
+    chip.appendChild(el("span", null, change.label || humanize(change.event_type)));
+    const removeBtn = el("button", null, "×");
+    removeBtn.type = "button";
+    removeBtn.setAttribute("aria-label", `Remove ${change.label || change.event_type}`);
+    removeBtn.addEventListener("click", () => removeWhatIfChange(change.id));
+    chip.appendChild(removeBtn);
+    container.appendChild(chip);
+  });
+}
+
+function toEventRequestPayload(change) {
+  const day = String(change.effective_day ?? 0);
+  if (change.event_type === "resource_capacity_changed") {
+    return {
+      event_type: "resource_capacity_changed",
+      effective_day: day,
+      resource_type: change.resource_type,
+      capacity_delta: Number(change.capacity_delta),
+    };
+  }
+  if (change.event_type === "supplier_delivery_delayed") {
+    const body = {
+      event_type: "supplier_delivery_delayed",
+      effective_day: day,
+      days_delta: String(change.days_delta),
+    };
+    if (change.purchase_order_number) body.purchase_order_number = change.purchase_order_number;
+    return body;
+  }
+  if (change.event_type === "activity_duration_changed") {
+    return {
+      event_type: "activity_duration_changed",
+      effective_day: day,
+      process_id: change.process_id,
+      activity_id: change.activity_id,
+      hours: String(change.hours),
+    };
+  }
+  if (change.event_type === "process_parameter_changed") {
+    return {
+      event_type: "process_parameter_changed",
+      effective_day: day,
+      process_id: change.process_id,
+      parameter: change.parameter,
+      value: String(change.value),
+    };
+  }
+  if (change.event_type === "inventory_replenishment") {
+    return {
+      event_type: "inventory_replenishment",
+      effective_day: day,
+      sku: change.sku,
+      quantity: String(change.quantity),
+    };
+  }
+  const orderBody = {
+    event_type: "order_arrival",
+    effective_day: day,
+    sku: change.sku,
+    quantity: String(change.quantity),
+    priority: Number(change.priority ?? 0),
+  };
+  if (change.unit_price) orderBody.unit_price = String(change.unit_price);
+  return orderBody;
+}
+
+async function runWhatIfComparison() {
+  const horizonSelect = document.getElementById("whatif-horizon");
+  const horizonDays = Number(horizonSelect?.value || state.whatif.horizonDays || 14);
+  state.whatif.horizonDays = horizonDays;
+  const seed = state.whatif.seed;
+
+  const runBtn = document.getElementById("whatif-run-btn");
+  if (runBtn) runBtn.disabled = true;
+
+  try {
+    const baseline = await api("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify({ name: "Operations Baseline" }),
+    });
+    const alt = await api(`/api/sessions/${baseline.simulation_session_id}/fork`, {
+      method: "POST",
+      body: JSON.stringify({ name: "Operations What-if" }),
+    });
+
+    for (const change of state.whatif.changes) {
+      await api(`/api/sessions/${alt.simulation_session_id}/events`, {
+        method: "POST",
+        body: JSON.stringify(toEventRequestPayload(change)),
+      });
+    }
+
+    const compareResult = await api("/api/compare", {
+      method: "POST",
+      body: JSON.stringify({
+        baseline: { session_id: baseline.simulation_session_id, horizon_days: horizonDays, random_seed: seed },
+        alternative: { session_id: alt.simulation_session_id, horizon_days: horizonDays, random_seed: seed },
+      }),
+    });
+
+    state.whatif.baselineSessionId = baseline.simulation_session_id;
+    state.whatif.altSessionId = alt.simulation_session_id;
+    state.whatif.compareResult = compareResult;
+    state.whatif.auditLoadedRunId = null;
+
+    const auditDrawer = document.getElementById("ops-audit-drawer");
+    if (auditDrawer) auditDrawer.open = false;
+
+    const badge = document.getElementById("whatif-safety-badge");
+    if (badge && compareResult.alternative?.actual_state_unchanged) {
+      badge.textContent = "Simulated What-if · Actual State unchanged";
+    }
+
+    renderWhatIfKpis(compareResult, horizonDays);
+    setupPlayback(compareResult, horizonDays);
+  } finally {
+    if (runBtn) runBtn.disabled = false;
+  }
+}
+
+const WHATIF_KPI_SPECS = [
+  { key: "ending_backlog", label: "Ending Backlog", fmt: (v) => formatNumber(v), lowerIsBetter: true },
+  { key: "fulfilment_rate", label: "Fulfilment Rate", fmt: (v) => formatPercent(v), lowerIsBetter: false },
+  { key: "average_waiting_hours", label: "Avg Wait Hours", fmt: (v) => `${formatNumber(v, 1)}h`, lowerIsBetter: true },
+  { key: "stockout_count", label: "Stockout Waits", fmt: (v) => formatNumber(v), lowerIsBetter: true },
+  { key: "gross_profit", label: "Gross Profit", fmt: (v) => formatSgd(v), lowerIsBetter: false },
+  { key: "ending_cash", label: "Ending Cash", fmt: (v) => formatSgd(v), lowerIsBetter: false },
+  { key: "minimum_cash", label: "Minimum Cash", fmt: (v) => formatSgd(v), lowerIsBetter: false },
+];
+
+function isComparisonZeroImpact(compareResult) {
+  const comp = compareResult?.comparison || {};
+  const allKpisZero = Object.values(comp).every((row) => Number(row?.difference || 0) === 0);
+  if (!allKpisZero) return false;
+  const baseTl = compareResult?.baseline?.node_timeline || [];
+  const altTl = compareResult?.alternative?.node_timeline || [];
+  const baseEnd = baseTl[baseTl.length - 1]?.nodes || {};
+  const altEnd = altTl[altTl.length - 1]?.nodes || {};
+  for (const key of Object.keys(baseEnd)) {
+    if (
+      baseEnd[key]?.queued !== altEnd[key]?.queued ||
+      baseEnd[key]?.blocked !== altEnd[key]?.blocked
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function renderWhatIfKpis(compareResult, horizonDays) {
+  const strip = document.getElementById("whatif-kpi-strip");
+  const zeroNotice = document.getElementById("whatif-zero-impact");
+  const comp = compareResult?.comparison || {};
+  if (strip) {
+    strip.innerHTML = "";
+    strip.hidden = false;
+    WHATIF_KPI_SPECS.forEach((spec) => {
+      const row = comp[spec.key];
+      if (!row) return;
+      const card = el("div", "whatif-kpi-card");
+      card.appendChild(el("span", "whatif-kpi-label", spec.label));
+
+      const vals = el("div", "whatif-kpi-values mono");
+      vals.appendChild(el("span", "muted", spec.fmt(row.baseline)));
+      vals.appendChild(el("span", null, "→"));
+      vals.appendChild(el("strong", null, spec.fmt(row.alternative)));
+      card.appendChild(vals);
+
+      const diffNum = Number(row.difference || 0);
+      const isZero = Number.isNaN(diffNum) || diffNum === 0;
+      const isGood = !isZero && (spec.lowerIsBetter ? diffNum < 0 : diffNum > 0);
+      const cls = isZero ? "delta-neutral" : isGood ? "delta-good" : "delta-bad";
+      const prefix = diffNum > 0 ? "+" : "";
+      const diffLabel = isZero ? "No change (0)" : `${prefix}${spec.fmt(row.difference)}`;
+      card.appendChild(el("span", `whatif-kpi-delta mono ${cls}`, diffLabel));
+
+      strip.appendChild(card);
+    });
+  }
+
+  if (zeroNotice) {
+    if (isComparisonZeroImpact(compareResult)) {
+      const hasStockGateBlock = (state.operationModel?.summary?.blocked_objects || 0) > 0;
+      const hint = hasStockGateBlock
+        ? "Possible reason: orders are blocked by inventory stock shortages rather than staff capacity."
+        : "Possible reason: existing capacity already clears the queue within this horizon, or events take effect after orders finish.";
+      zeroNotice.textContent = `No measurable impact within ${horizonDays} days (baseline and alternative produced identical results). ${hint}`;
+      zeroNotice.hidden = false;
+    } else {
+      zeroNotice.textContent = "";
+      zeroNotice.hidden = true;
+    }
+  }
+}
+
+function setupPlayback(compareResult, horizonDays) {
+  stopPlayback();
+  const timeline = compareResult?.alternative?.node_timeline || [];
+  const maxDay = Math.max(0, timeline.length - 1);
+  state.playback.maxDay = maxDay;
+  state.playback.day = Math.min(horizonDays, maxDay);
+
+  const playBar = document.getElementById("ops-playback-bar");
+  if (playBar) playBar.hidden = timeline.length === 0;
+
   const scrub = document.getElementById("scrub");
   if (scrub) {
-    scrub.max = "0";
-    scrub.value = "0";
-    scrub.disabled = true;
+    scrub.max = String(maxDay);
+    scrub.value = String(state.playback.day);
+    scrub.disabled = timeline.length === 0;
   }
   ["play", "pause", "step"].forEach((id) => {
     const btn = document.getElementById(id);
-    if (btn) btn.disabled = true;
+    if (btn) btn.disabled = timeline.length === 0;
   });
-  renderEvents();
-  updateScenarioStepper();
+  applyPlaybackFrame(state.playback.day);
 }
 
-async function createSession(event) {
-  event.preventDefault();
-  const name = document.getElementById("session-name").value;
-  const session = await api("/api/sessions", {
-    method: "POST",
-    body: JSON.stringify({ name }),
-  });
-  state.sessionId = session.simulation_session_id;
-  state.baselineSessionId = null;
-  state.baselineRunId = null;
-  state.lastRun = null;
-  state.events = session.scenario_events;
-  document.getElementById("session-info").textContent =
-    `Baseline session ${state.sessionId.slice(0, 8)}… ready — run it first or add baseline events.`;
-  document.getElementById("event-form").hidden = false;
-  document.getElementById("run-form").hidden = false;
-  document.getElementById("set-baseline").disabled = true;
-  document.getElementById("run-compare").disabled = true;
-  document.getElementById("comparison-table").textContent = "";
-  document.getElementById("run-metrics").textContent = "";
-  document.getElementById("audit-evidence").textContent = "";
-  document.getElementById("trace-table").textContent = "";
-  document.getElementById("accounting-table").textContent = "";
-  renderEvents();
-  updateScenarioStepper();
-}
-
-async function addEvent(event) {
-  event.preventDefault();
-  const session = await api(`/api/sessions/${state.sessionId}/events`, {
-    method: "POST",
-    body: JSON.stringify(collectEventPayload()),
-  });
-  state.events = session.scenario_events;
-  renderEvents();
-  updateScenarioStepper();
-}
-
-async function addPreset(preset) {
-  const session = await api(`/api/sessions/${state.sessionId}/events/preset`, {
-    method: "POST",
-    body: JSON.stringify({ preset }),
-  });
-  state.events = session.scenario_events;
-  renderEvents();
-  updateScenarioStepper();
-}
-
-// ---- Run + metrics (Task 8) -------------------------------------------------
-
-function renderMetrics(metrics) {
-  const container = document.getElementById("run-metrics");
-  container.innerHTML = "";
-  const table = el("table");
-  for (const [key, value] of Object.entries(metrics)) {
-    if (key === "resource_utilization") continue;
-    const tr = el("tr");
-    tr.appendChild(el("td", null, humanize(key)));
-    tr.appendChild(el("td", "mono", String(value)));
-    table.appendChild(tr);
-  }
-  container.appendChild(table);
-}
-
-async function runSimulation(event) {
-  event.preventDefault();
-  const horizon_days = Number(document.getElementById("horizon").value);
-  const random_seed = Number(document.getElementById("seed").value);
-  const result = await api(`/api/sessions/${state.sessionId}/run`, {
-    method: "POST",
-    body: JSON.stringify({ horizon_days, random_seed }),
-  });
-  state.lastRun = result;
-  renderMetrics(result.summary_metrics);
-  setupPlayback(result);
-  renderAudit(result);
-  document.getElementById("set-baseline").disabled = state.baselineSessionId !== null;
-  document.getElementById("run-compare").disabled = state.baselineSessionId === null;
-  updateScenarioStepper();
-}
-
-// ---- Comparison panel (Task 8) ----------------------------------------------
-
-async function pinBaseline() {
-  state.baselineSessionId = state.sessionId;
-  state.baselineRunId = state.lastRun ? state.lastRun.simulation_run_id : null;
-  const child = await api(`/api/sessions/${state.baselineSessionId}/fork`, {
-    method: "POST",
-    body: JSON.stringify({ name: "Alternative scenario" }),
-  });
-  state.sessionId = child.simulation_session_id;
-  state.lastRun = null;
-  state.events = child.scenario_events;
-  renderEvents();
-  document.getElementById("session-info").textContent =
-    `Baseline ${state.baselineSessionId.slice(0, 8)}… pinned · ` +
-    `editing Alternative ${state.sessionId.slice(0, 8)}…`;
-  document.getElementById("event-form").hidden = false;
-  document.getElementById("run-form").hidden = false;
-  document.getElementById("run-compare").disabled = false;
-  document.getElementById("set-baseline").disabled = true;
-  document.getElementById("comparison-table").textContent =
-    `Baseline pinned (${state.baselineSessionId.slice(0, 8)}…). Add events on the left, then click "Compare with baseline".`;
-  updateScenarioStepper();
-}
-
-async function runComparison() {
-  const horizon_days = Number(document.getElementById("horizon").value);
-  const random_seed = Number(document.getElementById("seed").value);
-  const body = {
-    baseline: { session_id: state.baselineSessionId, horizon_days, random_seed },
-    alternative: { session_id: state.sessionId, horizon_days, random_seed },
-  };
-  const result = await api("/api/compare", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-  renderComparison(result.comparison);
-  updateScenarioStepper();
-}
-
-/**
- * Execute a full 1-click baseline vs alternative comparison directly in Scenario Lab.
- */
-async function quickComparePreset(presetKind) {
-  const horizon_days = Number(document.getElementById("horizon")?.value || 30);
-  const random_seed = Number(document.getElementById("seed")?.value || 42);
-
-  // Step 1: Create a clean Baseline session matching the current DataSnapshot.
-  const baseline = await api("/api/sessions", {
-    method: "POST",
-    body: JSON.stringify({ name: "Baseline (Current Capacity)" }),
-  });
-  state.baselineSessionId = baseline.simulation_session_id;
-  state.baselineRunId = null;
-
-  // Step 2: Fork an isolated Alternative session and inject the selected intervention.
-  const altLabels = {
-    warehouse_1: "Alternative (+1 Warehouse Worker)",
-    warehouse_2: "Alternative (+2 Warehouse Workers)",
-    supplier: "Alternative (Expedite Supplier -3d)",
-  };
-  const child = await api(`/api/sessions/${state.baselineSessionId}/fork`, {
-    method: "POST",
-    body: JSON.stringify({ name: altLabels[presetKind] || "Alternative scenario" }),
-  });
-  state.sessionId = child.simulation_session_id;
-
-  let updatedAlt;
-  if (presetKind === "warehouse_2") {
-    updatedAlt = await api(`/api/sessions/${state.sessionId}/events`, {
-      method: "POST",
-      body: JSON.stringify({
-        event_type: "resource_capacity_changed",
-        effective_day: "0",
-        resource_type: "warehouse_staff",
-        capacity_delta: 2,
-      }),
-    });
-  } else {
-    const presetName = presetKind === "supplier" ? "expedited_supplier_delivery" : "warehouse_capacity_increase";
-    updatedAlt = await api(`/api/sessions/${state.sessionId}/events/preset`, {
-      method: "POST",
-      body: JSON.stringify({ preset: presetName }),
-    });
-  }
-  state.events = updatedAlt.scenario_events || [];
-
-  // Step 3: Reveal custom forms & update state so user can tweak further if desired.
-  const eventForm = document.getElementById("event-form");
-  const runForm = document.getElementById("run-form");
-  if (eventForm) eventForm.hidden = false;
-  if (runForm) runForm.hidden = false;
-  document.getElementById("session-info").textContent =
-    `Quick Compare active · Baseline ${state.baselineSessionId.slice(0, 8)}… vs ${altLabels[presetKind] || "Alternative"} (${state.sessionId.slice(0, 8)}…)`;
-  document.getElementById("set-baseline").disabled = true;
-  document.getElementById("run-compare").disabled = false;
-  renderEvents();
-
-  // Step 4: Execute matched Baseline vs Alternative compare + full alternative trace run.
-  const [compareResult, altRun] = await Promise.all([
-    api("/api/compare", {
-      method: "POST",
-      body: JSON.stringify({
-        baseline: { session_id: state.baselineSessionId, horizon_days, random_seed },
-        alternative: { session_id: state.sessionId, horizon_days, random_seed },
-      }),
-    }),
-    api(`/api/sessions/${state.sessionId}/run`, {
-      method: "POST",
-      body: JSON.stringify({ horizon_days, random_seed }),
-    }),
-  ]);
-
-  state.lastRun = altRun;
-  renderComparison(compareResult.comparison);
-  renderMetrics(altRun.summary_metrics);
-  setupPlayback(altRun);
-  renderAudit(altRun);
-  updateScenarioStepper();
-}
-
-function renderComparison(comparison) {
-  const container = document.getElementById("comparison-table");
-  container.innerHTML = "";
-  const table = el("table");
-  const head = el("tr");
-  ["Metric", "Baseline", "Alternative", "Delta"].forEach((h) =>
-    head.appendChild(el("th", null, h))
-  );
-  table.appendChild(head);
-  for (const [key, row] of Object.entries(comparison)) {
-    const tr = el("tr");
-    tr.appendChild(el("td", null, humanize(key)));
-    tr.appendChild(el("td", "mono", row.baseline));
-    tr.appendChild(el("td", "mono", row.alternative));
-    const diffNum = Number(row.difference);
-    const diffClass = Number.isNaN(diffNum) || diffNum === 0
-      ? "mono delta-neutral"
-      : diffNum > 0
-        ? "mono delta-pos"
-        : "mono delta-neg";
-    const diffText = diffNum > 0 && !String(row.difference).startsWith("+")
-      ? `+${row.difference}`
-      : String(row.difference);
-    tr.appendChild(el("td", diffClass, diffText));
-    table.appendChild(tr);
-  }
-  container.appendChild(table);
-}
-
-// ---- Trace playback (Task 9) ------------------------------------------------
-
-function setupPlayback(result) {
-  stopPlayback();
-  const trace = result.event_trace;
-  state.playback.trace = trace;
-  state.playback.index = 0;
-  state.playback.hours = trace.map((t) => Number(t.simulated_hour));
+function applyPlaybackFrame(dayIndex) {
+  const maxDay = state.playback.maxDay || 0;
+  const bounded = Math.max(0, Math.min(Number(dayIndex || 0), maxDay));
+  state.playback.day = bounded;
   const scrub = document.getElementById("scrub");
-  scrub.max = String(Math.max(trace.length - 1, 0));
-  scrub.value = "0";
-  scrub.disabled = trace.length === 0;
-  document.getElementById("play").disabled = trace.length === 0;
-  document.getElementById("pause").disabled = trace.length === 0;
-  document.getElementById("step").disabled = trace.length === 0;
-  renderUtilization(result.summary_metrics.resource_utilization);
-  applyPlaybackFrame(0);
-}
-
-function clearActiveNodes() {
-  document.querySelectorAll(".node.active").forEach((n) => n.classList.remove("active"));
-}
-
-function applyPlaybackFrame(index) {
-  const trace = state.playback.trace;
-  if (trace.length === 0) return;
-  const bounded = Math.max(0, Math.min(index, trace.length - 1));
-  state.playback.index = bounded;
-  const event = trace[bounded];
-  clearActiveNodes();
-  const nodeId = event.node_id;
-  if (nodeId) {
-    const chain = document.querySelector(`.node-chain[data-process-id="${event.process_id}"]`);
-    if (chain) {
-      const processDetails = chain.closest("details.process-flow");
-      if (processDetails) processDetails.open = true;
-      const node = chain.querySelector(`.node[data-node-id="${nodeId}"]`);
-      if (node) node.classList.add("active");
-    }
-  }
-  document.getElementById("scrub").value = String(bounded);
-  document.getElementById("clock").textContent =
-    `hour ${event.simulated_hour} · seq ${event.sequence} · ${event.event_type}`;
-  const spotlight = document.getElementById("playback-spotlight");
-  if (spotlight) {
-    spotlight.innerHTML = "";
-    spotlight.classList.remove("muted");
-    spotlight.appendChild(el("span", "status-pill tone-info", `Seq #${event.sequence}`));
-    spotlight.appendChild(el("span", "mono", `Hour ${event.simulated_hour}`));
-    spotlight.appendChild(el("b", null, humanize(event.event_type)));
-    if (event.process_id) spotlight.appendChild(el("span", "muted", humanize(event.process_id)));
-    if (event.node_id) spotlight.appendChild(el("span", "mono status-pill tone-neutral", event.node_id));
-    if (event.object_id) spotlight.appendChild(el("span", "mono", `Object: ${event.object_id}`));
-  }
+  if (scrub) scrub.value = String(bounded);
+  const clock = document.getElementById("clock");
+  if (clock) clock.textContent = `Day ${bounded} / ${maxDay}`;
+  renderOperationsMap();
 }
 
 function stepPlayback() {
-  applyPlaybackFrame(state.playback.index + 1);
+  const next = state.playback.day >= state.playback.maxDay ? 0 : state.playback.day + 1;
+  applyPlaybackFrame(next);
 }
 
 function playPlayback() {
   stopPlayback();
+  if (state.playback.day >= state.playback.maxDay) {
+    applyPlaybackFrame(0);
+  }
   state.playback.timer = window.setInterval(() => {
-    if (state.playback.index >= state.playback.trace.length - 1) {
+    if (state.playback.day >= state.playback.maxDay) {
       stopPlayback();
       return;
     }
-    applyPlaybackFrame(state.playback.index + 1);
-  }, 400);
+    applyPlaybackFrame(state.playback.day + 1);
+  }, 550);
 }
 
 function stopPlayback() {
@@ -1362,20 +1770,20 @@ function stopPlayback() {
   }
 }
 
-function renderUtilization(utilization) {
-  const container = document.getElementById("utilization");
-  container.innerHTML = "";
-  for (const [resource, value] of Object.entries(utilization || {})) {
-    const meter = el("div", "utilization-meter");
-    meter.appendChild(el("div", "muted", `${resource}: ${value}`));
-    const bar = el("div", "utilization-bar");
-    const fill = el("div", "utilization-fill");
-    const pct = Math.max(0, Math.min(100, Number(value) * 100));
-    fill.style.width = `${pct}%`;
-    bar.appendChild(fill);
-    meter.appendChild(bar);
-    container.appendChild(meter);
-  }
+async function loadLazyAuditEvidence() {
+  const altSessionId = state.whatif.altSessionId;
+  const altRunId = state.whatif.compareResult?.alternative?.simulation_run_id;
+  if (!altSessionId || !altRunId || state.whatif.auditLoadedRunId === altRunId) return;
+  const result = await api(`/api/sessions/${altSessionId}/run`, {
+    method: "POST",
+    body: JSON.stringify({
+      horizon_days: state.whatif.horizonDays,
+      random_seed: state.whatif.seed,
+      include_trace: true,
+    }),
+  });
+  state.whatif.auditLoadedRunId = altRunId;
+  renderAudit(result);
 }
 
 function renderTable(containerId, headers, rows) {
@@ -1552,42 +1960,12 @@ function renderOverview(payload) {
   );
 }
 
-function renderOperations(data) {
-  const s = data.summary;
-  renderModuleStats("operations-kpis", [
-    ["Business objects", formatNumber(s.business_object_count)],
-    ["Processes", formatNumber(s.process_count)],
-    ["Active steps", formatNumber(s.active_node_count)],
-    ["Resource pools", formatNumber(s.resource_count)],
-    ["Order to cash", formatNumber(s.order_to_cash_objects)],
-    ["Procure to pay", formatNumber(s.procure_to_pay_objects)],
-  ]);
-  renderTable(
-    "operations-nodes",
-    ["Current process step", "Objects"],
-    data.objects_by_current_node.map((row) => [humanize(row.node_id), row.object_count])
-  );
-  renderTable(
-    "operations-resources",
-    ["Process", "Step", "Resource", "Capacity", "Origin"],
-    data.resources.map((row) => [
-      humanize(row.process_id),
-      humanize(row.node_id),
-      humanize(row.resource_type),
-      formatNumber(row.capacity_units),
-      humanize(row.data_origin),
-    ])
-  );
-  document.getElementById("operations-note").textContent = data.measurement_note;
-}
-
 /**
- * Load consolidated BI summary and Operations snapshot metrics in one HTTP call.
+ * Load consolidated BI summary in one HTTP call.
  */
 async function loadOverview() {
   const payload = await api("/api/overview");
   renderOverview(payload);
-  renderOperations(payload.operations);
 }
 
 // ---- Assistant chat (Task 10) -----------------------------------------------
@@ -1820,10 +2198,11 @@ function navigateToDataTable(tableId, searchQuery = "") {
 }
 
 /**
- * Jump from an AI Evidence link into the Process Operation Model and highlight the relevant object/node.
+ * Jump from an AI Evidence link into the Operations Flow Map and highlight the relevant object/node.
  */
 function navigateToProcessObject(objectNumber = "", nodeId = "") {
   showFunctionPage("operations");
+  setOperationsMode("actual");
   const model = state.operationModel;
   if (objectNumber && model?.objects?.some((o) => o.object_number === objectNumber)) {
     selectTracedObject(objectNumber);
@@ -1831,10 +2210,93 @@ function navigateToProcessObject(objectNumber = "", nodeId = "") {
     for (const lane of model.lanes) {
       const q = (lane.queues || []).find((item) => item.node_id === nodeId);
       if (q) {
-        selectProcessNode(lane, q);
+        openNodeDrawer(lane.process_id, q.node_id);
         break;
       }
     }
+  }
+  document.getElementById("processes-panel")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+}
+
+/**
+ * Map run_what_if_simulation assumptions (one per change: {type, ...}) to What-if changes.
+ */
+function evidenceAssumptionsToChanges(assumptions) {
+  const changes = [];
+  for (const a of assumptions) {
+    const day = Number(a.day || 0);
+    const dayLabel = day ? ` · Day ${day}` : "";
+    if (a.type === "staff") {
+      const delta = Number(a.delta);
+      changes.push({
+        event_type: "resource_capacity_changed",
+        effective_day: day,
+        resource_type: a.resource_type,
+        capacity_delta: delta,
+        label: `${humanize(a.resource_type)} ${delta > 0 ? `+${delta}` : delta}${dayLabel || " · Day 0"}`,
+      });
+    } else if (a.type === "step_duration") {
+      changes.push({
+        event_type: "activity_duration_changed",
+        effective_day: day,
+        process_id: a.process_id,
+        activity_id: a.step,
+        hours: Number(a.hours),
+        label: `${humanize(a.step)} ${formatNumber(a.hours, 2)}h${dayLabel}`,
+      });
+    } else if (a.type === "process_parameter") {
+      changes.push({
+        event_type: "process_parameter_changed",
+        effective_day: day,
+        process_id: a.process_id,
+        parameter: a.parameter,
+        value: Number(a.value),
+        label: `${humanize(a.parameter)} = ${formatNumber(a.value, 2)}${dayLabel}`,
+      });
+    } else if (a.type === "supplier_delivery") {
+      const days = Number(a.days);
+      changes.push({
+        event_type: "supplier_delivery_delayed",
+        effective_day: 0,
+        days_delta: days,
+        purchase_order_number: a.purchase_order || null,
+        label: `${a.purchase_order || "Next PO"} ${days < 0 ? `${days}d (expedite)` : `+${days}d (delay)`}`,
+      });
+    } else if (a.type === "stock_arrival") {
+      changes.push({
+        event_type: "inventory_replenishment",
+        effective_day: day,
+        sku: a.sku,
+        quantity: Number(a.quantity),
+        label: `Restock ${a.sku} +${formatNumber(a.quantity)}${dayLabel}`,
+      });
+    } else if (a.type === "new_order") {
+      changes.push({
+        event_type: "order_arrival",
+        effective_day: day,
+        sku: a.sku,
+        quantity: Number(a.quantity),
+        unit_price: a.unit_price || null,
+        priority: Number(a.priority || 0),
+        label: `New order ${a.sku} × ${formatNumber(a.quantity)}${dayLabel}`,
+      });
+    }
+  }
+  return changes;
+}
+
+function openWhatIfFromEvidence(data = {}) {
+  showFunctionPage("operations");
+  setOperationsMode("whatif");
+  resetWhatIf();
+
+  const horizon = Number(data.horizon_days || 14);
+  state.whatif.horizonDays = [7, 14, 30].includes(horizon) ? horizon : 14;
+  const horizonSelect = document.getElementById("whatif-horizon");
+  if (horizonSelect) horizonSelect.value = String(state.whatif.horizonDays);
+
+  for (const change of evidenceAssumptionsToChanges(data.assumptions || [])) {
+    addWhatIfChange(change);
   }
   document.getElementById("processes-panel")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
 }
@@ -1855,6 +2317,18 @@ function summarizeEvidenceItem(item) {
   }
   if (d.sales_order_count !== undefined) {
     facts.push(`Orders: ${d.sales_order_count} total, ${d.backlog_count ?? 0} in backlog`);
+  }
+  if (Array.isArray(d.diagnoses)) {
+    d.diagnoses.forEach((dx) => {
+      const main = (dx.causes || [])[0];
+      facts.push(`${humanize(String(dx.step || "").split(".").pop())}: ${main?.summary || humanize(dx.main_cause)}`);
+    });
+  }
+  if (Array.isArray(d.step_changes) && d.step_changes.length) {
+    const top = d.step_changes[0];
+    facts.push(
+      `${humanize(String(top.step).split(".").pop())}: ${top.queued.baseline} -> ${top.queued.alternative} orders (simulated)`
+    );
   }
   if (item.state_type === "external" && Array.isArray(d.sources)) {
     facts.push(`Web search "${d.query}": ${d.sources.length} public sources (unverified)`);
@@ -1896,6 +2370,12 @@ function evidenceTargetRefs(item) {
   if (tool === "inspect_snapshot") {
     refs.push({ label: "View Sales Orders →", kind: "table", tableId: "sales_orders", query: "" });
     refs.push({ label: "Open Process Model →", kind: "process", objectNumber: "", nodeId: "" });
+  }
+  if (tool === "diagnose_bottleneck" && Array.isArray(d.diagnoses)) {
+    d.diagnoses.slice(0, 2).forEach((dx) => {
+      const nodeId = String(dx.step || "").split(".").pop();
+      if (nodeId) refs.push({ label: `Open ${humanize(nodeId)} →`, kind: "process", objectNumber: "", nodeId });
+    });
   }
   if (tool === "query_snapshot_records") {
     const tbl = d.table || d.dataset || "sales_orders";
@@ -1985,7 +2465,7 @@ function renderEvidencePanel(reply) {
       btn.type = "button";
       btn.addEventListener("click", () => {
         if (ref.kind === "table") navigateToDataTable(ref.tableId, ref.query);
-        else if (ref.kind === "simulation") showFunctionPage("simulation");
+        else if (ref.kind === "simulation") openWhatIfFromEvidence(item.data);
         else navigateToProcessObject(ref.objectNumber, ref.nodeId);
       });
       linkRow.appendChild(btn);
@@ -2300,14 +2780,9 @@ const FUNCTION_PAGES = {
     description: "Inspect the imported tables (read-only) and view business signals.",
   },
   operations: {
-    eyebrow: "YAML OPERATION MODEL",
-    title: "Process Operation Model",
-    description: "Interactive Order-to-Cash & Procure-to-Pay queues, shared pools, and object journeys.",
-  },
-  simulation: {
-    eyebrow: "ISOLATED WHAT-IF SANDBOX",
-    title: "Scenario Lab",
-    description: "Test staffing or supplier scenarios standalone, compare baselines, and replay execution traces.",
+    eyebrow: "ENTERPRISE FLOW MAP",
+    title: "Operations & What-if",
+    description: "Live Order-to-Cash & Procure-to-Pay flow map with shared staff/inventory pools and inline What-if simulation.",
   },
   assistant: {
     eyebrow: "GROUNDED STREAMING ANALYSIS",
@@ -2319,13 +2794,18 @@ const FUNCTION_PAGES = {
 const OUTER_PAGE = {
   overview: "overview",
   operations: "operations",
-  simulation: "simulation",
   assistant: "assistant",
 };
 
 function showFunctionPage(pageId, updateHash = true) {
-  const config = FUNCTION_PAGES[pageId] || FUNCTION_PAGES.overview;
-  const resolvedId = FUNCTION_PAGES[pageId] ? pageId : "overview";
+  let requestedMode = null;
+  let targetId = pageId;
+  if (pageId === "simulation") {
+    targetId = "operations";
+    requestedMode = "whatif";
+  }
+  const config = FUNCTION_PAGES[targetId] || FUNCTION_PAGES.overview;
+  const resolvedId = FUNCTION_PAGES[targetId] ? targetId : "overview";
   document.querySelectorAll("[data-page]").forEach((view) => {
     const active = view.dataset.page === resolvedId;
     view.hidden = !active;
@@ -2345,6 +2825,11 @@ function showFunctionPage(pageId, updateHash = true) {
   if (updateHash && window.location.hash !== `#${resolvedId}`) {
     window.history.replaceState(null, "", `#${resolvedId}`);
   }
+  if (requestedMode) {
+    setOperationsMode(requestedMode);
+  } else if (resolvedId === "operations") {
+    scheduleDrawFlowConnectors();
+  }
   document.querySelector(".app-main")?.scrollTo?.({ top: 0, behavior: "smooth" });
 }
 
@@ -2353,10 +2838,11 @@ function initFunctionNavigation() {
     button.addEventListener("click", () => showFunctionPage(button.dataset.pageTarget));
   });
   const requested = window.location.hash.slice(1);
-  showFunctionPage(FUNCTION_PAGES[requested] ? requested : "overview", false);
-  window.addEventListener("hashchange", () => {
+  const validInitial = requested === "simulation" || FUNCTION_PAGES[requested];
+  showFunctionPage(validInitial ? requested : "overview", false);
+  window.addEventListener?.("hashchange", () => {
     const pageId = window.location.hash.slice(1);
-    if (FUNCTION_PAGES[pageId]) showFunctionPage(pageId, false);
+    if (pageId === "simulation" || FUNCTION_PAGES[pageId]) showFunctionPage(pageId, false);
   });
 }
 
@@ -2364,42 +2850,54 @@ function initFunctionNavigation() {
 
 function init() {
   initFunctionNavigation();
-  document.getElementById("session-form").addEventListener("submit", (event) =>
-    runAction("Creating session…", () => createSession(event))
-  );
-  document.getElementById("event-form").addEventListener("submit", (event) =>
-    runAction("Adding scenario event…", () => addEvent(event))
-  );
-  document.getElementById("event-type").addEventListener("change", renderEventFields);
-  document
-    .getElementById("preset-warehouse")
-    .addEventListener("click", () =>
-      runAction("Adding warehouse preset…", () => addPreset("warehouse_capacity_increase"))
+
+  document.getElementById("ops-mode-actual").addEventListener("click", () => setOperationsMode("actual"));
+  document.getElementById("ops-mode-whatif").addEventListener("click", () => setOperationsMode("whatif"));
+  document.getElementById("ops-drawer-close").addEventListener("click", closeInspectorDrawer);
+
+  document.getElementById("ops-object-search").addEventListener("change", (e) => {
+    const val = e.target.value.trim();
+    if (val) selectTracedObject(val);
+  });
+  document.getElementById("ops-object-search").addEventListener("input", (e) => {
+    const val = e.target.value.trim();
+    const match = (state.operationModel?.objects || []).find(
+      (o) => o.object_number.toLowerCase() === val.toLowerCase()
     );
-  document
-    .getElementById("preset-supplier")
-    .addEventListener("click", () =>
-      runAction("Adding supplier preset…", () => addPreset("expedited_supplier_delivery"))
-    );
-  document.getElementById("run-form").addEventListener("submit", (event) =>
-    runAction("Running deterministic simulation…", () => runSimulation(event))
+    if (match) selectTracedObject(match.object_number);
+    else if (!val) selectTracedObject("");
+  });
+  document.getElementById("ops-object-clear").addEventListener("click", () => {
+    const input = document.getElementById("ops-object-search");
+    if (input) input.value = "";
+    selectTracedObject("");
+  });
+
+  document.getElementById("whatif-preset-warehouse").addEventListener("click", () => {
+    adjustPoolCapacity("warehouse_staff", 1);
+  });
+  document.getElementById("whatif-preset-supplier").addEventListener("click", () => {
+    addWhatIfChange({
+      event_type: "supplier_delivery_delayed",
+      effective_day: 0,
+      days_delta: -3,
+      purchase_order_number: null,
+      label: "Next PO -3d (expedite)",
+    });
+  });
+  document.getElementById("whatif-reset-btn").addEventListener("click", resetWhatIf);
+  document.getElementById("whatif-horizon").addEventListener("change", (e) => {
+    state.whatif.horizonDays = Number(e.target.value || 14);
+  });
+  document.getElementById("whatif-run-btn").addEventListener("click", () =>
+    runAction("Running isolated What-if comparison…", runWhatIfComparison)
   );
-  document.getElementById("set-baseline").addEventListener("click", () =>
-    runAction("Forking an isolated alternative…", pinBaseline)
-  );
-  document.getElementById("run-compare").addEventListener("click", () =>
-    runAction("Comparing isolated sessions…", runComparison)
-  );
-  document.getElementById("quick-compare-warehouse")?.addEventListener("click", () =>
-    runAction("Comparing +1 warehouse worker vs baseline…", () => quickComparePreset("warehouse_1"))
-  );
-  document.getElementById("quick-compare-warehouse-2")?.addEventListener("click", () =>
-    runAction("Comparing +2 warehouse workers vs baseline…", () => quickComparePreset("warehouse_2"))
-  );
-  document.getElementById("quick-compare-supplier")?.addEventListener("click", () =>
-    runAction("Comparing expedited supplier delivery vs baseline…", () => quickComparePreset("supplier"))
-  );
-  document.getElementById("reset-scenario-btn")?.addEventListener("click", resetScenarioLab);
+  document.getElementById("ops-audit-drawer").addEventListener("toggle", (e) => {
+    if (e.target.open) {
+      runAction("Loading trace and accounting evidence…", loadLazyAuditEvidence);
+    }
+  });
+
   document.getElementById("play").addEventListener("click", playPlayback);
   document.getElementById("pause").addEventListener("click", stopPlayback);
   document.getElementById("step").addEventListener("click", stepPlayback);
@@ -2458,7 +2956,7 @@ function init() {
     renderActiveDataTable();
   });
 
-  renderEventFields();
+  window.addEventListener?.("resize", scheduleDrawFlowConnectors);
   document.getElementById("assistant-verify-btn")?.addEventListener("click", () =>
     refreshAssistantStatus(true)
   );

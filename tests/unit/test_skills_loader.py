@@ -15,7 +15,7 @@ def test_skills_loader_discovers_only_coordinator_and_reference_specialist() -> 
         assert skill.body
 
     sim = load_skill("scenario-simulation")
-    assert sim.tools == ("run_what_if_simulation",)
+    assert sim.tools == ("list_simulation_levers", "run_what_if_simulation")
 
 
 def test_system_rules_progressive_disclosure_and_no_ghost_tools() -> None:
@@ -40,5 +40,5 @@ def test_activate_skill_tool_returns_playbook_and_unlocked_tools() -> None:
     ctx = ToolExecutionContext(snapshot_id="snap-1", agent_run_id="run-1", conversation_id="c-1")
     out = spec.handler(validated, ctx)
     assert out["activated_skill"] == "scenario-simulation"
-    assert out["unlocked_tools"] == ["run_what_if_simulation"]
+    assert out["unlocked_tools"] == ["list_simulation_levers", "run_what_if_simulation"]
     assert "Scenario Simulation Playbook" in out["playbook"]

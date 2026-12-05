@@ -218,8 +218,7 @@ def test_progressive_skill_activation_and_argument_self_correction() -> None:
     assert isinstance(run["observability"].get("elapsed_ms"), int)
     # Digest captured baseline/alternative IDs automatically for next turn.
     assert any(
-        d["reference_ids"].get("alternative_run_id") == "alt-2"
-        for d in run["evidence_digests"]
+        d["reference_ids"].get("alternative_run_id") == "alt-2" for d in run["evidence_digests"]
     )
 
 
@@ -311,3 +310,83 @@ def test_indirect_injection_is_flagged_without_destroying_business_text() -> Non
     assert run["status"] == "completed"
     assert run["security_events"][0]["type"] == "indirect_prompt_injection"
     assert run["security_events"][0]["action"] == "flagged_untrusted"
+
+
+def _read_call(call_id: str) -> dict[str, Any]:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "read_facts", "arguments": '{"k": 1}'},
+    }
+
+
+def test_empty_answer_gets_one_tool_free_wrap_up_call() -> None:
+    """A reasoning model that spends its whole output budget thinking returns no text."""
+
+    seen_tools: list[int] = []
+
+    class EmptyThenAnswer:
+        def complete(
+            self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+        ) -> dict[str, Any]:
+            seen_tools.append(len(tools))
+            if len(seen_tools) == 1:
+                return {"role": "assistant", "content": None, "tool_calls": [_read_call("c1")]}
+            if len(seen_tools) == 2:
+                return {"role": "assistant", "content": ""}  # budget spent on reasoning
+            assert (
+                messages[-1]["role"] == "system" and "Do not call tools" in messages[-1]["content"]
+            )
+            return {"role": "assistant", "content": "The value is 1."}
+
+    executor = ToolExecutor(_build_registry(), lambda args, snap: None)
+    run = AgentRuntime(executor, _MemoryStore(), EmptyThenAnswer()).run("k?", snapshot_id="snap-1")
+    assert run["status"] == "completed"
+    assert run["reply"] == "The value is 1."
+    assert seen_tools[2] == 0  # the wrap-up call offered no tools
+
+
+def test_running_out_of_rounds_still_answers_from_evidence() -> None:
+    calls: list[int] = []
+
+    class AlwaysWantsMoreTools:
+        def complete(
+            self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+        ) -> dict[str, Any]:
+            calls.append(len(tools))
+            if not tools:
+                return {"role": "assistant", "content": "Partial answer from 2 lookups."}
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [_read_call(f"c{len(calls)}")],
+            }
+
+    executor = ToolExecutor(_build_registry(), lambda args, snap: None)
+    runtime = AgentRuntime(executor, _MemoryStore(), AlwaysWantsMoreTools(), max_rounds=3)
+    run = runtime.run("dig deep", snapshot_id="snap-1")
+    assert run["status"] == "completed"
+    assert run["reply"] == "Partial answer from 2 lookups."
+    assert run["observability"]["tool_call_count"] == 2
+    assert calls[-1] == 0
+
+
+def test_tool_budget_overflow_wraps_up_instead_of_failing() -> None:
+    class Greedy:
+        def complete(
+            self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+        ) -> dict[str, Any]:
+            if not tools:
+                return {"role": "assistant", "content": "Answer with what I have."}
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [_read_call(f"g{i}") for i in range(5)],
+            }
+
+    executor = ToolExecutor(_build_registry(), lambda args, snap: None)
+    runtime = AgentRuntime(executor, _MemoryStore(), Greedy(), max_tool_calls=3)
+    run = runtime.run("everything", snapshot_id="snap-1")
+    assert run["status"] == "completed"
+    assert run["reply"] == "Answer with what I have."
+    assert run["observability"]["tool_call_count"] == 0

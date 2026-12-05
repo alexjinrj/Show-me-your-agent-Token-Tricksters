@@ -16,13 +16,24 @@ def test_run_is_deterministic(client: TestClient) -> None:
     assert second.status_code == 200
     body = first.json()
     assert body["result_hash"] == second.json()["result_hash"]
-    assert len(body["event_trace"]) > 0
+    assert "event_trace" not in body
+    assert "checkpoints" not in body
+    assert "accounting_impacts" not in body
+    assert len(body["node_timeline"]) == 31
     assert "summary_metrics" in body
-    assert "accounting_impacts" in body
     assert body["actual_state_unchanged"] is True
-    assert any(event["node_id"] for event in body["event_trace"])
     # Decimal serialized as string.
     assert isinstance(body["summary_metrics"]["revenue"], str)
+
+    with_trace = client.post(
+        f"/api/sessions/{session_id}/run",
+        json={"horizon_days": 30, "random_seed": 42, "include_trace": True},
+    )
+    assert with_trace.status_code == 200
+    trace_body = with_trace.json()
+    assert len(trace_body["event_trace"]) > 0
+    assert "accounting_impacts" in trace_body
+    assert any(event["node_id"] for event in trace_body["event_trace"])
 
 
 def test_run_unknown_session_404(client: TestClient) -> None:
@@ -66,6 +77,34 @@ def test_compare_extra_warehouse_worker(client: TestClient) -> None:
     assert any(key.startswith("resource_utilization.") for key in body["comparison"])
     # Deterministic across repeated calls.
     assert body == second.json()
+    assert len(body["baseline"]["node_timeline"]) == 31
+    assert len(body["alternative"]["node_timeline"]) == 31
+    assert body["baseline"]["actual_state_unchanged"] is True
+    assert body["alternative"]["actual_state_unchanged"] is True
+    assert len(first.content) < 100_000
     # An extra warehouse worker reduces average waiting hours.
     diff = body["comparison"]["average_waiting_hours"]["difference"]
     assert diff.startswith("-") or diff == "0"
+
+
+def test_inventory_replenishment_event_endpoint(client: TestClient) -> None:
+    session_id = _session(client, "Restock")
+    event = client.post(
+        f"/api/sessions/{session_id}/events",
+        json={
+            "event_type": "inventory_replenishment",
+            "effective_day": "1",
+            "sku": "TT-R982",
+            "quantity": "15",
+        },
+    )
+    assert event.status_code == 200, event.text
+    run = client.post(
+        f"/api/sessions/{session_id}/run",
+        json={"horizon_days": 14, "random_seed": 42, "include_trace": True},
+    )
+    assert run.status_code == 200, run.text
+    assert any(
+        item["event_type"] == "inventory_replenished"
+        for item in run.json()["event_trace"]
+    )

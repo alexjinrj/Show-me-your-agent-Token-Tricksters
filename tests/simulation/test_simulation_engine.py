@@ -189,3 +189,31 @@ def test_process_parameter_changes_runtime_without_python_business_logic_changes
     )
 
     assert configured_payment == baseline_payment - Decimal("144")
+
+
+def test_node_timeline_matches_operation_model_at_day_zero(
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
+) -> None:
+    from domain.analytics.operation_model import OperationModel
+    from domain.process.catalog import load_runtime_process_catalog
+
+    bundle = snapshot(importer, snapshots, demo_path)
+    op_model = OperationModel.from_snapshot(bundle, load_runtime_process_catalog()).to_dict()
+    result = run_simulation(bundle, [], 14, 42)
+
+    assert len(result.node_timeline) == 15
+    assert [entry.day for entry in result.node_timeline] == list(range(15))
+    day0 = result.node_timeline[0].nodes
+    for lane in op_model["lanes"]:
+        pid = lane["process_id"]
+        for queue in lane["queues"]:
+            key = f"{pid}.{queue['node_id']}"
+            assert key in day0
+            assert day0[key].queued == queue["queue_depth"]
+            assert day0[key].blocked == queue["blocked_count"]
+    assert set(result.node_timeline[0].pools) == {
+        "finance_staff",
+        "purchasing_staff",
+        "sales_staff",
+        "warehouse_staff",
+    }

@@ -84,8 +84,72 @@ class SupplierDeliveryDelayedEvent(ApiModel):
         )
 
 
+class InventoryReplenishmentEvent(ApiModel):
+    event_type: Literal["inventory_replenishment"]
+    effective_day: Decimal = Field(default=Decimal("0"), ge=0)
+    sku: str = Field(min_length=1)
+    quantity: Decimal = Field(gt=0)
+
+    def to_scenario_event(self) -> ScenarioEvent:
+        return ScenarioEvent(
+            event_type="inventory_replenishment",
+            effective_day=self.effective_day,
+            payload={
+                "sku": self.sku.strip(),
+                "quantity": str(self.quantity),
+            },
+        )
+
+
+class ActivityDurationChangedEvent(ApiModel):
+    """From effective_day on, one unit of work at this step takes ``hours``."""
+
+    event_type: Literal["activity_duration_changed"]
+    effective_day: Decimal = Field(default=Decimal("0"), ge=0)
+    process_id: str = Field(min_length=1)
+    activity_id: str = Field(min_length=1)
+    hours: Decimal = Field(gt=0, le=8760)
+
+    def to_scenario_event(self) -> ScenarioEvent:
+        return ScenarioEvent(
+            event_type="activity_duration_changed",
+            effective_day=self.effective_day,
+            payload={
+                "process_id": self.process_id,
+                "activity_id": self.activity_id,
+                "hours": str(self.hours),
+            },
+        )
+
+
+class ProcessParameterChangedEvent(ApiModel):
+    """From effective_day on, a process parameter (e.g. payment terms, hours) has ``value``."""
+
+    event_type: Literal["process_parameter_changed"]
+    effective_day: Decimal = Field(default=Decimal("0"), ge=0)
+    process_id: str = Field(min_length=1)
+    parameter: str = Field(min_length=1)
+    value: Decimal = Field(gt=0, le=8760)
+
+    def to_scenario_event(self) -> ScenarioEvent:
+        return ScenarioEvent(
+            event_type="process_parameter_changed",
+            effective_day=self.effective_day,
+            payload={
+                "process_id": self.process_id,
+                "parameter": self.parameter,
+                "value": str(self.value),
+            },
+        )
+
+
 EventRequest = Annotated[
-    OrderArrivalEvent | ResourceCapacityChangedEvent | SupplierDeliveryDelayedEvent,
+    OrderArrivalEvent
+    | ResourceCapacityChangedEvent
+    | SupplierDeliveryDelayedEvent
+    | InventoryReplenishmentEvent
+    | ActivityDurationChangedEvent
+    | ProcessParameterChangedEvent,
     Field(discriminator="event_type"),
 ]
 
@@ -102,6 +166,7 @@ class PresetRequest(ApiModel):
 class RunRequest(ApiModel):
     horizon_days: int = Field(default=30, gt=0, le=3650)
     random_seed: int = Field(default=42, ge=0)
+    include_trace: bool = False
 
 
 class RunSpec(ApiModel):
@@ -115,3 +180,4 @@ class RunSpec(ApiModel):
 class CompareRequest(ApiModel):
     baseline: RunSpec
     alternative: RunSpec
+    include_trace: bool = False

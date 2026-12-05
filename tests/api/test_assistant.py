@@ -44,7 +44,9 @@ def test_assistant_carries_context_ids_and_status(client: TestClient) -> None:
     assert tool_names == {
         "activate_skill",
         "describe_tables",
+        "diagnose_bottleneck",
         "inspect_snapshot",
+        "list_simulation_levers",
         "query_snapshot_records",
         "run_what_if_simulation",
     }

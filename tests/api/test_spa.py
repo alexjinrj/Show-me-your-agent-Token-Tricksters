@@ -35,38 +35,32 @@ def test_spa_references_endpoints_and_controls() -> None:
     assert "/api/sessions" in app_js
     for control in ("play", "pause", "step", "scrub"):
         assert control in app_js
-    assert "resource_utilization" in app_js
-    assert "event.node_id" in app_js
-    assert 'chain.closest("details.process-flow")' in app_js
+    assert "node_timeline" in app_js
+    assert "include_trace: true" in app_js
     assert "actual_state_unchanged" in app_js
     assert "/fork" in app_js
     assert 'timeZone: "Asia/Singapore"' in app_js
     assert "toISOString" in app_js
     assert "/api/assistant/stream" in app_js
-    assert "quickComparePreset" in app_js
+    assert "openWhatIfFromEvidence" in app_js
 
 
-def test_index_has_four_core_pages_and_separated_scenario_lab() -> None:
+def test_index_has_unified_operations_flow_map() -> None:
     index = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
     for control_id in ('id="play"', 'id="pause"', 'id="step"', 'id="scrub"'):
         assert control_id in index
     assert 'id="chat-form"' in index
-    assert 'id="comparison-table"' in index
-    assert 'id="quick-compare-warehouse"' in index
-    assert 'id="playback-spotlight"' in index
-    assert index.count("data-page-target=") == 4
-    assert index.count("data-page=") == 4
+    assert 'id="ops-flow-canvas"' in index
+    assert 'id="ops-mode-actual"' in index
+    assert 'id="ops-mode-whatif"' in index
+    assert 'id="whatif-run-btn"' in index
+    assert 'id="ops-inspector-drawer"' in index
+    assert index.count("data-page-target=") == 3
+    assert index.count("data-page=") == 3
     assert 'data-page="overview"' in index
     assert 'data-page="operations"' in index
-    assert 'data-page="simulation"' in index
     assert 'data-page="assistant"' in index
-    # Scenario panels live in the Scenario Lab (simulation) page, not inside operations.
-    ops_section = index.split('data-page="operations"', 1)[1].split('data-page="simulation"', 1)[0]
-    sim_section = index.split('data-page="simulation"', 1)[1].split('data-page="assistant"', 1)[0]
-    assert 'id="scenario-panel"' not in ops_section
-    assert 'id="scenario-panel"' in sim_section
-    assert 'id="comparison-panel"' in sim_section
-    assert 'id="playback-panel"' in sim_section
+    assert 'data-page="simulation"' not in index
     assert 'data-page="crm"' not in index
     assert 'data-page="sales"' not in index
     assert 'data-page="inventory"' not in index

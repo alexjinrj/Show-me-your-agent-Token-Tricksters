@@ -40,6 +40,7 @@ from agent.guardrails import (
     summarize_run,
     verify_tool_evidence,
 )
+from agent.guardrails.topic_guard import TopicGuard, off_topic_reply
 from agent.memory import ConversationMemoryStore, build_context_messages, extract_evidence_digests
 from agent.state import AgentTurnState
 from agent.tools.contracts import ToolExecutionContext
@@ -55,6 +56,11 @@ BLOCKED_REPLY = (
     "security instructions, reveal hidden prompts or disclose credentials."
 )
 DISABLED_REPLY = "LLM 尚未配置（请设置 OPENAI_API_KEY），未执行分析或工具调用。"
+WRAP_UP_PROMPT = (
+    "Tool budget for this turn is used up. Do not call tools. Answer the user now, in their "
+    "language, from the tool results above: lead with the conclusion, give the figures you "
+    "have, and say briefly what you could not check. Keep any private reasoning short."
+)
 
 
 @contextmanager
@@ -107,6 +113,7 @@ class GraphDependencies:
     get_llm_client: Callable[[], LLMClient | None]
     get_limits: Callable[[], RuntimeLimits]
     system_prompt: str
+    topic_guard: TopicGuard | None = None
 
 
 def extract_run_payload(state: dict[str, Any] | AgentTurnState) -> dict[str, Any]:
@@ -194,6 +201,15 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
             state["snapshot_id"],
         )
         prompt_security = assess_input(state["user_message"])
+        if prompt_security["status"] == "allowed" and deps.topic_guard is not None:
+            topic = deps.topic_guard.check(state["user_message"])
+            prompt_security["topic_scope"] = topic
+            if topic["verdict"] == "out_of_scope":
+                prompt_security |= {
+                    "status": "blocked",
+                    "categories": ["off_topic"],
+                    "message": "The request is not about the company's business.",
+                }
         enabled = deps.get_llm_client() is not None
         update: dict[str, Any] = {
             "enabled": enabled,
@@ -204,7 +220,9 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
         if _is_cancelled():
             return update | {"status": "cancelled", "reply": "Request cancelled."}
         if prompt_security["status"] == "blocked":
-            reply, status = BLOCKED_REPLY, "blocked"
+            off_topic = prompt_security["categories"] == ["off_topic"]
+            reply = off_topic_reply(state["user_message"]) if off_topic else BLOCKED_REPLY
+            status = "blocked"
         elif not enabled:
             reply, status = DISABLED_REPLY, "disabled"
         else:
@@ -244,50 +262,80 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
         }
 
     def call_model(state: AgentTurnState) -> dict[str, Any]:
+        """One model round. Ends with an answer even when a budget runs out.
+
+        Out of rounds, tool calls or time, or an empty answer: the model is called once more
+        with no tools and told to answer from the evidence it already has (``WRAP_UP_PROMPT``),
+        instead of the turn failing with nothing to show.
+        """
+
         limits = deps.get_limits()
         llm_client = deps.get_llm_client()
         messages = list(state.get("messages", []))
         usage_log = list(state.get("model_usage", []))
+        used_calls = len(state.get("seen_call_ids", []))
         try:
             _raise_if_cancelled()
             round_number = int(state.get("round_count", 0)) + 1
             if llm_client is None:
                 raise LLMError("LLM client is not configured")
-            if round_number > limits.max_rounds:
-                raise LLMError("Reasoning-round budget exhausted")
-            if monotonic() >= float(state.get("deadline_monotonic", 0.0)):
-                raise LLMError("Runtime time budget exhausted")
             if len(json.dumps(messages)) > limits.max_context_chars:
                 raise LLMError("Context budget exhausted; narrow the analysis")
+            client = llm_client
 
-            # Tools visible this round depend on which skills the model has activated so far.
-            tools = deps.executor.registry.openai_tool_schemas(state.get("active_skills", []))
-            _emit("status", stage="thinking", round=round_number)
-            stream_fn = getattr(llm_client, "stream_complete", None)
-            if _EVENT_SINK.get() is not None and callable(stream_fn):
-                assistant = dict(
-                    stream_fn(
-                        messages,
-                        tools,
-                        on_token=lambda delta: _emit("token", delta=delta, round=round_number),
-                        on_reset=lambda reason: _emit(
-                            "stream_reset", reason=reason, round=round_number
-                        ),
-                        cancel_event=_CANCEL_EVENT.get(),
-                    )
+            def invoke(tools: list[dict[str, Any]], wrap_up: bool) -> dict[str, Any]:
+                sent = (
+                    [*messages, {"role": "system", "content": WRAP_UP_PROMPT}]
+                    if wrap_up
+                    else messages
                 )
-            else:
-                assistant = dict(llm_client.complete(messages, tools))
-                if not assistant.get("tool_calls") and isinstance(assistant.get("content"), str):
-                    _emit("token", delta=assistant["content"], round=round_number)
-            _raise_if_cancelled()
+                _emit("status", stage="answering" if wrap_up else "thinking", round=round_number)
+                stream_fn = getattr(client, "stream_complete", None)
+                if _EVENT_SINK.get() is not None and callable(stream_fn):
+                    reply = dict(
+                        stream_fn(
+                            sent,
+                            tools,
+                            on_token=lambda delta: _emit("token", delta=delta, round=round_number),
+                            on_reset=lambda reason: _emit(
+                                "stream_reset", reason=reason, round=round_number
+                            ),
+                            cancel_event=_CANCEL_EVENT.get(),
+                        )
+                    )
+                else:
+                    reply = dict(client.complete(sent, tools))
+                    if not reply.get("tool_calls") and isinstance(reply.get("content"), str):
+                        _emit("token", delta=reply["content"], round=round_number)
+                _raise_if_cancelled()
+                usage = reply.pop("_usage", {})
+                if isinstance(usage, dict) and usage:
+                    usage_log.append(usage)
+                return reply
 
-            usage = assistant.pop("_usage", {})
-            if isinstance(usage, dict) and usage:
-                usage_log.append(usage)
+            out_of_budget = (
+                round_number >= limits.max_rounds
+                or used_calls >= limits.max_tool_calls
+                or monotonic() >= float(state.get("deadline_monotonic", 0.0))
+            )
+            # Tools visible this round depend on which skills the model has activated so far.
+            tools = (
+                []
+                if out_of_budget
+                else deps.executor.registry.openai_tool_schemas(state.get("active_skills", []))
+            )
+            assistant = invoke(tools, wrap_up=out_of_budget)
             calls = assistant.get("tool_calls") or []
             if not isinstance(calls, list):
                 raise LLMError("Invalid LLM tool calls")
+            content = assistant.get("content")
+            answered = isinstance(content, str) and bool(content.strip())
+            too_many = bool(calls) and used_calls + len(calls) > limits.max_tool_calls
+            if (not calls and not answered) or too_many or (calls and out_of_budget):
+                if answered:  # drop text streamed alongside the refused tool calls
+                    _emit("stream_reset", reason="wrap_up", round=round_number)
+                assistant = invoke([], wrap_up=True)
+                calls = []
 
             update: dict[str, Any] = {
                 "round_count": round_number,
@@ -299,8 +347,6 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
                 if not isinstance(reply, str) or not reply.strip():
                     raise LLMError("LLM returned no answer")
                 return update | {"pending_tool_calls": [], "status": "completed", "reply": reply}
-            if len(state.get("seen_call_ids", [])) + len(calls) > limits.max_tool_calls:
-                raise LLMError("Tool-call budget exhausted")
             return update | {"messages": [*messages, assistant], "pending_tool_calls": calls}
         except Exception as exc:
             return _halt(exc, model_usage=usage_log)
@@ -320,8 +366,6 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
         }
         try:
             _raise_if_cancelled()
-            if monotonic() >= float(state.get("deadline_monotonic", 0.0)):
-                raise LLMError("Runtime time budget exhausted")
             calls = _claim_calls(state, seen_ids)
             batch = deps.executor.execute_batch(
                 calls,

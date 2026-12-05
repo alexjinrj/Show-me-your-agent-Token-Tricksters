@@ -65,7 +65,18 @@ class _ReferenceStreamingLLM(OpenAIClient):
                         "type": "function",
                         "function": {
                             "name": "run_what_if_simulation",
-                            "arguments": '{"warehouse_additional_workers": 1, "horizon_days": 15}',
+                            "arguments": json.dumps(
+                                {
+                                    "changes": [
+                                        {
+                                            "type": "staff",
+                                            "resource_type": "warehouse_staff",
+                                            "delta": 1,
+                                        }
+                                    ],
+                                    "horizon_days": 15,
+                                }
+                            ),
                         },
                     }
                 ],

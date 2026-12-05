@@ -13,9 +13,10 @@ ALLOWED_AGENT_ACCESS: frozenset[str] = frozenset({"read", "simulate"})
 class RuntimeLimits:
     """Bounded operational limits for a single Agent turn."""
 
-    max_rounds: int = 8
-    max_tool_calls: int = 16
-    deadline_seconds: float = 90.0
+    max_rounds: int = 10
+    max_tool_calls: int = 24
+    # Soft deadline: once passed, the next model call must answer from what it has (no tools).
+    deadline_seconds: float = 150.0
     max_context_chars: int = 120_000
     max_tool_output_chars: int = 24_000
 

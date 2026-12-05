@@ -3,8 +3,9 @@
 * ``inspect_snapshot``        headline KPIs and bottlenecks (same definitions as the dashboard)
 * ``describe_tables``         the data catalog: datasets, columns, meanings, value ranges, relations
 * ``query_snapshot_records``  one structured query over one dataset (``domain.analytics.query``)
+* ``diagnose_bottleneck``     why a step is stuck: stock / staff / timing causes with the numbers
 
-All three only receive ``load_snapshot``; none can reach the database.
+All four only receive ``load_snapshot``; none can reach the database.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from domain.analytics.catalog import (
     relations_of,
     sample_values,
 )
+from domain.analytics.diagnosis import diagnose
 from domain.analytics.metrics import balances_by_account, inventory_risk, sales_summary
 from domain.analytics.operation_model import OperationModel
 from domain.analytics.query import DatasetQuery, run_query
@@ -48,6 +50,18 @@ class DescribeTablesInput(BaseModel):
         default_factory=list,
         max_length=4,
         description="Datasets to describe in detail. Empty = a short list of all datasets.",
+    )
+
+
+class DiagnoseBottleneckInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    step: str | None = Field(
+        default=None,
+        description=(
+            'One step as "process_id.node_id" (e.g. "order_to_cash.allocate_inventory"). '
+            "Omit to diagnose the most congested steps."
+        ),
     )
 
 
@@ -94,7 +108,7 @@ def make_snapshot_tools(
     load_snapshot: SnapshotLoader,
     process_catalog: RuntimeProcessCatalog,
 ) -> tuple[ToolSpec[Any], ...]:
-    """Construct the three read-only snapshot tools."""
+    """Construct the four read-only snapshot tools."""
 
     def source_for(ctx: ToolExecutionContext) -> DatasetSource:
         return DatasetSource(load_snapshot(ctx.snapshot_id), process_catalog)
@@ -139,6 +153,13 @@ def make_snapshot_tools(
             payload["tables"] = _overview(source)
             payload["hint"] = "Call describe_tables with tables=[...] for column meanings."
         return dict(canonical_data(payload))
+
+    def diagnose_bottleneck(
+        inp: DiagnoseBottleneckInput, ctx: ToolExecutionContext
+    ) -> dict[str, Any]:
+        snapshot = load_snapshot(ctx.snapshot_id)
+        model = OperationModel.from_snapshot(snapshot, process_catalog).to_dict()
+        return dict(canonical_data({"snapshot_id": ctx.snapshot_id, **diagnose(model, inp.step)}))
 
     def query_snapshot_records(inp: DatasetQuery, ctx: ToolExecutionContext) -> dict[str, Any]:
         result = run_query(inp, source_for(ctx))
@@ -185,4 +206,20 @@ def make_snapshot_tools(
         skill_tags=("core",),
         state_type="actual",
     )
-    return inspect_spec, describe_spec, query_spec
+    diagnose_spec = ToolSpec(
+        name="diagnose_bottleneck",
+        description=(
+            "Explain WHY process steps are stuck, in one call. For each congested step (or the "
+            "one given): waiting / blocked / overdue counts, and ranked causes with numbers: "
+            "stock shortage per SKU (on hand, demand, shortfall, open purchase orders and whether "
+            "they cover it or are late), staff capacity (queued hours vs staff, time to clear), "
+            "plus example orders. Use it for any 'why is it blocked / where does it get stuck' "
+            "question before querying tables by hand."
+        ),
+        input_model=DiagnoseBottleneckInput,
+        access="read",
+        handler=diagnose_bottleneck,
+        skill_tags=("core",),
+        state_type="actual",
+    )
+    return inspect_spec, describe_spec, query_spec, diagnose_spec

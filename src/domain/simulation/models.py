@@ -73,6 +73,8 @@ class ScenarioEvent(CanonicalModel):
             "resource_capacity_changed": {"resource_type", "capacity_delta"},
             "supplier_delivery_delayed": set(),
             "inventory_replenishment": {"sku", "quantity"},
+            "activity_duration_changed": {"process_id", "activity_id", "hours"},
+            "process_parameter_changed": {"process_id", "parameter", "value"},
         }[self.event_type]
         missing = sorted(required - self.payload.keys())
         if missing:
@@ -100,6 +102,14 @@ class ScenarioEvent(CanonicalModel):
                 raise ValueError("inventory replenishment quantity must be numeric") from exc
             if not quantity.is_finite() or quantity <= 0:
                 raise ValueError("inventory replenishment quantity must be greater than zero")
+        if self.event_type in {"activity_duration_changed", "process_parameter_changed"}:
+            key = "hours" if self.event_type == "activity_duration_changed" else "value"
+            try:
+                number = Decimal(str(self.payload[key]))
+            except InvalidOperation as exc:
+                raise ValueError(f"{self.event_type} {key} must be numeric") from exc
+            if not number.is_finite() or number <= 0 or number > Decimal("8760"):
+                raise ValueError(f"{self.event_type} {key} must be between 0 and 8760 hours")
         if self.event_type == "resource_capacity_changed":
             delta = self.payload["capacity_delta"]
             if not isinstance(delta, int) or isinstance(delta, bool) or delta == 0:
@@ -169,6 +179,24 @@ class SimulationCheckpoint(CanonicalModel):
     state_hash: HashDigest
 
 
+class NodeTimelineCounts(CanonicalModel):
+    queued: int = 0
+    in_progress: int = 0
+    blocked: int = 0
+    completed_today: int = 0
+
+
+class PoolTimelineStatus(CanonicalModel):
+    capacity: int = 0
+    busy: int = 0
+
+
+class NodeTimelineEntry(CanonicalModel):
+    day: int = Field(ge=0)
+    nodes: dict[str, NodeTimelineCounts] = Field(default_factory=dict)
+    pools: dict[str, PoolTimelineStatus] = Field(default_factory=dict)
+
+
 class SimulationRunResult(CanonicalModel):
     simulation_run_id: UUIDString
     simulation_session_id: UUIDString | None = None
@@ -188,6 +216,7 @@ class SimulationRunResult(CanonicalModel):
     event_trace: tuple[SimulationTraceEvent, ...]
     accounting_impacts: tuple[AccountingImpact, ...] = ()
     checkpoints: tuple[SimulationCheckpoint, ...] = ()
+    node_timeline: tuple[NodeTimelineEntry, ...] = ()
 
 
 class SimulationSession(CanonicalModel):

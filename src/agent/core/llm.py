@@ -34,6 +34,9 @@ DEFAULT_LLM_TIMEOUT_SECONDS = 120.0
 # (about 0.5s, 1s, ...). Gateways return a transient 503 when busy; one retry usually succeeds.
 # A streamed reply is only retried before its first token arrives.
 LLM_MAX_RETRIES = 2
+# Reasoning models spend part of this budget thinking before they write; 2048 was too small:
+# a long investigation used all of it on reasoning and returned an empty answer.
+DEFAULT_LLM_MAX_OUTPUT_TOKENS = 8192
 
 logger = logging.getLogger("business_coordinator.llm")
 
@@ -122,9 +125,7 @@ def _to_langchain_messages(messages: list[dict[str, Any]]) -> list[BaseMessage]:
 def _normalize_usage(ai_message: AIMessage) -> dict[str, Any]:
     token_usage = ai_message.response_metadata.get("token_usage")
     if isinstance(token_usage, dict):
-        cleaned = {
-            str(key): value for key, value in token_usage.items() if value is not None
-        }
+        cleaned = {str(key): value for key, value in token_usage.items() if value is not None}
         if cleaned:
             return cleaned
     usage_meta = ai_message.usage_metadata
@@ -197,6 +198,7 @@ class OpenAIClient:
         model: str = DEFAULT_OPENAI_MODEL,
         base_url: str = DEFAULT_OPENAI_BASE_URL,
         timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
+        max_output_tokens: int = DEFAULT_LLM_MAX_OUTPUT_TOKENS,
     ) -> None:
         if not api_key or not api_key.strip():
             raise ValueError("OPENAI_API_KEY must not be empty")
@@ -230,7 +232,7 @@ class OpenAIClient:
             base_url=self._sdk_base_url,
             timeout=timeout_seconds,
             max_retries=LLM_MAX_RETRIES,
-            max_completion_tokens=2048,
+            max_completion_tokens=max_output_tokens,
             http_client=self._http_client,
         )
 
@@ -430,8 +432,7 @@ class FallbackLLMClient:
                 latency_ms=fallback_status.latency_ms,
                 checked_at=fallback_status.checked_at,
                 error=(
-                    f"Primary failed ({primary_status.error}); "
-                    f"fallback {self.fallback.model} ready"
+                    f"Primary failed ({primary_status.error}); fallback {self.fallback.model} ready"
                 ),
             )
 
@@ -544,12 +545,15 @@ def load_llm_client_from_env(
     model = env.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip() or DEFAULT_OPENAI_MODEL
     raw_timeout = env.get("LLM_TIMEOUT_SECONDS", str(DEFAULT_LLM_TIMEOUT_SECONDS)).strip()
     timeout_seconds = float(raw_timeout) if raw_timeout else DEFAULT_LLM_TIMEOUT_SECONDS
+    raw_tokens = env.get("LLM_MAX_OUTPUT_TOKENS", "").strip()
+    max_output_tokens = int(raw_tokens) if raw_tokens else DEFAULT_LLM_MAX_OUTPUT_TOKENS
 
     primary = OpenAIClient(
         api_key=api_key,
         model=model,
         base_url=base_url,
         timeout_seconds=timeout_seconds,
+        max_output_tokens=max_output_tokens,
     )
     fallback_model = env.get("OPENAI_FALLBACK_MODEL", "").strip()
     if not fallback_model:
@@ -562,5 +566,6 @@ def load_llm_client_from_env(
         model=fallback_model,
         base_url=fallback_base,
         timeout_seconds=timeout_seconds,
+        max_output_tokens=max_output_tokens,
     )
     return FallbackLLMClient(primary, fallback)
