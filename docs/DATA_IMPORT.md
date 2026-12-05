@@ -1,6 +1,6 @@
 # CSV data import contract
 
-`ActualStateService.import_csv(...)` is the single Python entry point for a user CSV:
+`StateStore.import_csv(...)` (`src/db/store.py`) is the single Python entry point for a user CSV:
 
 ```text
 inspect -> resolve fields -> validate all rows -> stage -> atomic SQL commit
@@ -38,7 +38,7 @@ deterministic validation before anything reaches Enterprise State.
 ## Python example
 
 ```python
-result = actual_state_service.import_csv(
+result = store.import_csv(
     "customer-upload.csv",
     source_type="customers",
     mapping_version="customer-upload-v1",

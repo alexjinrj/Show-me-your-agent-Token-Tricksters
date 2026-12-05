@@ -2094,6 +2094,9 @@ function summarizeEvidenceItem(item) {
       : "";
     facts.push(`Activated skill: ${d.activated_skill}${unlocked}`);
   }
+  if (Array.isArray(d.tables)) {
+    facts.push(`Data catalog: ${d.tables.map((t) => humanize(t.table)).join(", ")}`);
+  }
   if (d.matched_count !== undefined && d.table) {
     facts.push(`${humanize(d.table)}: ${d.matched_count} matched (${d.returned_count ?? d.groups?.length ?? 0} shown)`);
   } else if (d.records && Array.isArray(d.records)) {
@@ -2110,6 +2113,9 @@ function summarizeEvidenceItem(item) {
   return facts;
 }
 
+// AI datasets computed by the operation model (no Data & BI table of their own).
+const OPERATION_MODEL_VIEWS = new Set(["process_orders", "process_steps", "resource_pools", "stock_positions"]);
+
 function evidenceTargetRefs(item) {
   const refs = [];
   const d = item.data || {};
@@ -2122,9 +2128,13 @@ function evidenceTargetRefs(item) {
   }
   if (tool === "query_snapshot_records") {
     const tbl = d.table || d.dataset || "sales_orders";
-    refs.push({ label: `View ${humanize(tbl)} →`, kind: "table", tableId: tbl, query: "" });
+    if (OPERATION_MODEL_VIEWS.has(tbl)) {
+      refs.push({ label: "Open Process Model →", kind: "process", objectNumber: "", nodeId: "" });
+    } else {
+      refs.push({ label: `View ${humanize(tbl)} →`, kind: "table", tableId: tbl, query: "" });
+    }
     const firstOrder = Array.isArray(d.records)
-      ? d.records.find((r) => r.object_number)?.object_number
+      ? d.records.map((r) => r.object_number || r.order_number).find(Boolean) || ""
       : "";
     if (firstOrder) {
       refs.push({ label: `Trace ${firstOrder} →`, kind: "process", objectNumber: firstOrder, nodeId: "" });

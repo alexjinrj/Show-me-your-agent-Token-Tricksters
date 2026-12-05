@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import uuid
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
@@ -12,19 +10,7 @@ from typing import Any, cast
 
 import simpy
 
-from domain.models import (
-    AccountingImpact,
-    AccountingLine,
-    DataSnapshot,
-    EnterpriseState,
-    ProcessId,
-    ScenarioEvent,
-    SimulationCheckpoint,
-    SimulationMetrics,
-    SimulationRunResult,
-    SimulationTraceEvent,
-    StateRecord,
-)
+from domain.model_types import ProcessId
 from domain.processes import (
     ConditionDefinition,
     DurationDefinition,
@@ -34,15 +20,26 @@ from domain.processes import (
     ProcessNodeDefinition,
     StateEffectDefinition,
 )
+from domain.serialization import canonical_hash, canonical_json
 from domain.simulation.process_runtime import (
     RuntimeProcessCatalog,
     load_runtime_process_catalog,
 )
 from domain.simulation.state import (
     SimulationState,
-    enterprise_state_to_simulation_state,
     snapshot_to_state,
 )
+from domain.simulation_models import (
+    AccountingImpact,
+    AccountingLine,
+    ScenarioEvent,
+    SimulationCheckpoint,
+    SimulationMetrics,
+    SimulationRunResult,
+    SimulationTraceEvent,
+)
+from domain.snapshot_models import DataSnapshot
+from domain.state_models import StateRecord
 
 MONEY = Decimal("0.01")
 NUMBER = Decimal("0.0001")
@@ -63,19 +60,6 @@ ACCOUNT_CODES = {
     "goods_received_not_invoiced": "GOODS_RECEIVED_NOT_INVOICED",
 }
 
-
-def _json_default(value: object) -> str:
-    if isinstance(value, Decimal):
-        return str(value)
-    raise TypeError(f"cannot encode {type(value)!r}")
-
-
-def _canonical_json(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=_json_default)
-
-
-def _hash(value: object) -> str:
-    return hashlib.sha256(_canonical_json(value).encode()).hexdigest()
 
 
 def _money(value: Decimal) -> Decimal:
@@ -714,32 +698,25 @@ def _result_metrics(context: RunContext) -> SimulationMetrics:
 
 
 def run_simulation(
-    snapshot: DataSnapshot | EnterpriseState,
+    snapshot: DataSnapshot,
     scenario_events: list[ScenarioEvent],
     horizon_days: int,
     random_seed: int,
     *,
     config_dir: Path | None = None,
 ) -> SimulationRunResult:
-    """Interpret validated activity YAML against a detached EnterpriseState."""
+    """Interpret validated activity YAML against a detached DataSnapshot."""
     if horizon_days <= 0:
         raise ValueError("horizon_days must be greater than zero")
-    if isinstance(snapshot, EnterpriseState):
-        if snapshot.as_of_time is None:
-            raise ValueError("EnterpriseState must include as_of_time for simulation")
-        state = enterprise_state_to_simulation_state(snapshot)
-        snapshot_time = snapshot.as_of_time
-        snapshot_hash = _hash(snapshot.snapshot().model_dump(mode="json"))
-    else:
-        state = snapshot_to_state(snapshot)
-        snapshot_time = snapshot.manifest.as_of_time
-        snapshot_hash = snapshot.manifest.content_hash
+    state = snapshot_to_state(snapshot)
+    snapshot_time = snapshot.manifest.as_of_time
+    snapshot_hash = snapshot.manifest.content_hash
     config = load_runtime_process_catalog(config_dir)
     events = sorted(
         scenario_events,
-        key=lambda item: (item.effective_day, item.event_type, _canonical_json(item.payload)),
+        key=lambda item: (item.effective_day, item.event_type, canonical_json(item.payload)),
     )
-    scenario_hash = _hash([event.model_dump(mode="json") for event in events])
+    scenario_hash = canonical_hash([event.model_dump(mode="json") for event in events])
     env = simpy.Environment()
     pools = {
         name: CapacityPool(env, capacity) for name, capacity in state.resource_capacities.items()
@@ -817,7 +794,7 @@ def run_simulation(
         "accounting_impacts": [item.model_dump(mode="json") for item in context.impacts],
         "checkpoints": [item.model_dump(mode="json") for item in context.checkpoints],
     }
-    result_hash = _hash(deterministic)
+    result_hash = canonical_hash(deterministic)
     run_id = str(uuid.uuid5(RUN_NAMESPACE, result_hash))
     return SimulationRunResult(
         simulation_run_id=run_id,

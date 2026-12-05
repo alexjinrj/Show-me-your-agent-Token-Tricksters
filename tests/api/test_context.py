@@ -13,7 +13,6 @@ def test_bootstrap_seeds_expected_counts(settings: Settings) -> None:
         "resources": 6,
         "inventory": 40,
         "balances": 6,
-        "business_events": 596,
         "business_objects": 550,
     }
 

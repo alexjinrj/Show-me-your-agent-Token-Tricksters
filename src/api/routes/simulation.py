@@ -17,11 +17,12 @@ from api.schemas import (
     RunSpec,
     SessionCreateRequest,
 )
-from domain.models import ScenarioEvent, SimulationRunResult, SimulationSession
 from domain.simulation.scenarios import (
     expedited_supplier_delivery,
     warehouse_capacity_increase,
 )
+from domain.simulation_models import ScenarioEvent, SimulationRunResult, SimulationSession
+from domain.snapshot_models import snapshot_fingerprint
 
 # ---------------------------------------------------------------------------
 # Routers & Shared Dependencies
@@ -38,21 +39,21 @@ def _serialize(session: SimulationSession) -> dict[str, Any]:
     return session.model_dump(mode="python")
 
 
-def _run_spec(context: DemoContext, spec: RunSpec) -> SimulationRunResult:
-    """Execute one run against a fresh, detached snapshot bundle.
+def _run_spec(context: DemoContext, spec: RunSpec) -> tuple[SimulationRunResult, bool]:
+    """Run one session on the current frozen snapshot; also report whether it stayed unchanged.
 
-    ``context.base_snapshot()`` returns an immutable ``DataSnapshot`` (frozen
-    pydantic models) with no ORM session attached, guaranteeing the simulation
-    never receives a writable database handle.
+    The simulator only ever receives the ``DataSnapshot`` object, never a database handle.
     """
 
     snapshot = context.base_snapshot()
-    return context.simulations.run_session(
+    before = snapshot_fingerprint(snapshot)
+    result = context.simulations.run_session(
         spec.session_id,
         snapshot,
         horizon_days=spec.horizon_days,
         random_seed=spec.random_seed,
     )
+    return result, snapshot_fingerprint(snapshot) == before
 
 
 # ---------------------------------------------------------------------------
@@ -159,17 +160,13 @@ def run_session(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    # Step 2: Capture pre-run Actual State hash and run against the frozen DataSnapshot.
-    actual_hash_before = context.base_manifest().content_hash
+    # Step 2: Run against the frozen DataSnapshot and report whether it stayed unchanged.
     try:
-        result = _run_spec(context, spec)
+        result, unchanged = _run_spec(context, spec)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    # Step 3: Verify snapshot immutability and attach the flag to the response payload.
-    actual_hash_after = context.base_manifest().content_hash
     payload = result.model_dump(mode="python")
-    payload["actual_state_unchanged"] = actual_hash_before == actual_hash_after
+    payload["actual_state_unchanged"] = unchanged
     return payload
 
 
@@ -189,8 +186,8 @@ def compare(
 
     # Step 2: Execute both detached simulation runs and compute deterministic metric deltas.
     try:
-        baseline = _run_spec(context, request.baseline)
-        alternative = _run_spec(context, request.alternative)
+        baseline, _ = _run_spec(context, request.baseline)
+        alternative, _ = _run_spec(context, request.alternative)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     comparison = context.simulations.compare_runs(baseline, alternative)

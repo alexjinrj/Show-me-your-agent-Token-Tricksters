@@ -46,17 +46,13 @@ def test_processes_expose_node_sequences(client: TestClient) -> None:
     assert len(response.json()["content_hash"]) == 64
 
 
-def test_snapshot_manifest_and_openings(client: TestClient) -> None:
+def test_snapshot_manifest_and_counts(client: TestClient) -> None:
     response = client.get("/api/snapshot")
     assert response.status_code == 200
     body = response.json()
     assert body["manifest"]["company_id"] == "SG-SME-001"
     assert len(body["manifest"]["content_hash"]) == 64
     assert body["counts"]["business_objects"] == 550
-    assert len(body["opening_balances"]) == 6
-    assert len(body["opening_inventory"]) == 40
-    # Decimal values serialized as strings, never floats.
-    assert isinstance(body["opening_balances"][0]["amount"], str)
     assert body["source_manifest"]["dataset"].startswith("Microsoft AdventureWorks")
     assert body["source_manifest"]["embedded_exception"]["backlog_orders"] == 100
 
@@ -67,7 +63,9 @@ def test_overview_endpoint_returns_bi_charts_and_operations_summary(client: Test
     body = response.json()
     assert body["schema_version"] == "overview-summary-v1"
     assert body["headline"]["backlog_count"] == 100
-    assert body["headline"]["fulfilment_rate"] == "0.8"
+    assert body["headline"]["fulfilment_rate"] == "0.8000"
+    # due_date lives in order details; it used to be read from the wrong place (always 0).
+    assert body["headline"]["overdue_orders"] == 20
     assert body["charts"]["order_status"]["total"] == 500
     assert body["charts"]["inventory_risk"]["total"] == 40
     assert body["charts"]["process_workload"]["order_to_cash"] == 500

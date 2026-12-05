@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-AccessMode = Literal["read", "simulate", "propose"]
+AccessMode = Literal["read", "simulate"]
 StateScope = Literal["actual", "simulated", "control"]
 
 

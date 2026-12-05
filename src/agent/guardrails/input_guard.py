@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-ALLOWED_AGENT_ACCESS: frozenset[str] = frozenset({"read", "simulate", "propose"})
+ALLOWED_AGENT_ACCESS: frozenset[str] = frozenset({"read", "simulate"})
 
 
 @dataclass(frozen=True)

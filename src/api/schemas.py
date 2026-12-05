@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from domain.models import ScenarioEvent
+from domain.simulation_models import ScenarioEvent
 
 
 class ApiModel(BaseModel):

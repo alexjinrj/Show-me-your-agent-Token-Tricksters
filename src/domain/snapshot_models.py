@@ -1,10 +1,18 @@
+"""DataSnapshot: the frozen, content-hashed view of the database that every reader uses.
+
+Only ``db.StateStore.create_snapshot`` makes one. Readers (pages, simulations, AI tools)
+get a snapshot or a ``SnapshotLoader`` and never a database handle.
+"""
+
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Literal
 
 from pydantic import Field, field_validator
 
 from domain.model_types import AwareDatetime, CanonicalModel, HashDigest, ProcessId, UUIDString
+from domain.serialization import canonical_hash
 
 
 class SnapshotRecord(CanonicalModel):
@@ -49,3 +57,13 @@ class DataSnapshot(CanonicalModel):
         if len(keys) != len(set(keys)):
             raise ValueError("snapshot record keys must be unique within each record type")
         return ordered
+
+
+SnapshotLoader = Callable[[str], DataSnapshot]
+"""Read-only access by ID: the only data access handed to readers such as AI tools."""
+
+
+def snapshot_fingerprint(snapshot: DataSnapshot) -> str:
+    """Hash of the in-memory snapshot. Equal before and after a run ⇒ the run changed nothing."""
+
+    return canonical_hash(snapshot)

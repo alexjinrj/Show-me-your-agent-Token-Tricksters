@@ -1,57 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
-from decimal import Decimal
 from pathlib import Path
 
-from domain.models import EnterpriseState, StateRecord
 from domain.object_schema import load_object_schema_registry, validate_process_object_contract
-from domain.process_config import load_process_definitions
-from domain.simulation.process_runtime import load_runtime_process_catalog
-from ingest.mapping import (
-    ActivityMappingSpec,
-    BindingMapping,
-    FieldMapping,
-    MappingCompiler,
-    ObjectMappingSpec,
-    load_mapping_spec,
-)
-from ingest.mapping_assistant import NoOpMappingAssistant, SourceProfile
+from domain.process_loader import load_process_definitions
 
 PROCESS_DIRECTORY = Path(__file__).parents[2] / "src" / "domain" / "process_definitions"
-
-
-def sales_order_state(*, process_hash: str) -> EnterpriseState:
-    record = StateRecord(
-        record_id="sales_order:SO-1",
-        record_kind="object",
-        record_type="sales_order",
-        project_id="COMPANY-1",
-        data={
-            "id": "SO-1-ID",
-            "object_number": "SO-1",
-            "object_type": "sales_order",
-            "process_id": "order_to_cash",
-            "current_activity_id": "receive_order",
-            "status": "new",
-            "entered_node_at": datetime.fromisoformat("2026-09-01T09:00:00+08:00"),
-            "amount": Decimal("25"),
-            "quantity": Decimal("5"),
-            "priority": 0,
-            "sku": "SKU-1",
-            "due_at": datetime.fromisoformat("2026-09-03T09:00:00+08:00"),
-            "sales_channel": "web",
-        },
-        state_type="actual",
-    )
-    return EnterpriseState(
-        scope_id="COMPANY-1",
-        project_id="COMPANY-1",
-        as_of_time=datetime.fromisoformat("2026-09-01T09:00:00+08:00"),
-        process_definition_hash=process_hash,
-        records={record.record_id: record},
-        state_type="actual",
-    )
 
 
 def test_object_schema_can_be_a_superset_of_process_requirements() -> None:
@@ -64,89 +18,3 @@ def test_object_schema_can_be_a_superset_of_process_requirements() -> None:
     assert "quantity" in sales_order.attributes
     assert "priority" in sales_order.attributes
     assert set(sales_order.attributes) > {"quantity", "status", "sku"}
-
-
-def test_mapping_compiler_builds_object_and_activity_invocation() -> None:
-    registry = load_object_schema_registry()
-    compiler = MappingCompiler(registry)
-    customer, as_of = compiler.compile_object(
-        {
-            "customer_code": "C-1",
-            "display_name": "Customer One",
-            "is_active": "true",
-            "snapshot_time": "2026-09-01T09:00:00+08:00",
-        },
-        ObjectMappingSpec(
-            mapping_version="customer-v1",
-            target_object_type="customer",
-            identity=("customer_number",),
-            attributes={
-                "customer_number": FieldMapping(source="customer_code"),
-                "name": FieldMapping(source="display_name"),
-                "active": FieldMapping(source="is_active", transform="boolean"),
-            },
-            as_of=FieldMapping(source="snapshot_time", transform="datetime"),
-        ),
-        project_id="COMPANY-1",
-    )
-    assert customer.record_id == "customer:C-1"
-    assert customer.data["active"] is True
-    assert as_of.isoformat() == "2026-09-01T09:00:00+08:00"
-
-    catalog = load_runtime_process_catalog()
-    state = sales_order_state(process_hash=catalog.content_hash)
-    invocation = compiler.compile_activity(
-        {
-            "transaction_id": "TX-1",
-            "order_number": "SO-1",
-            "occurred_at": "2026-09-01T10:00:00+08:00",
-        },
-        ActivityMappingSpec(
-            mapping_version="sales-history-v1",
-            process_id="order_to_cash",
-            activity_id="receive_order",
-            source_record_id="transaction_id",
-            occurred_at=FieldMapping(source="occurred_at", transform="datetime"),
-            bindings={
-                "subject": BindingMapping(
-                    object_type="sales_order",
-                    lookup={"object_number": "order_number"},
-                )
-            },
-        ),
-        state=state,
-    )
-    assert invocation.bindings == {"subject": "sales_order:SO-1"}
-
-
-def test_mapping_assistant_is_an_optional_proposal_only_port() -> None:
-    proposal = NoOpMappingAssistant().propose_mapping(
-        SourceProfile(source_name="input.csv", columns=("id",), row_count=1),
-        load_object_schema_registry(),
-        load_runtime_process_catalog(),
-    )
-    assert proposal.status == "manual_mapping_required"
-    assert proposal.proposed_mapping is None
-
-
-def test_mapping_spec_loads_from_yaml_without_python_changes(tmp_path: Path) -> None:
-    path = tmp_path / "customer-v1.yaml"
-    path.write_text(
-        """
-mapping_type: object_snapshot
-mapping_version: customer-v1
-target_object_type: customer
-identity: [customer_number]
-attributes:
-  customer_number: {source: customer_code}
-  name: {source: customer_name}
-  active: {source: is_active, transform: boolean}
-as_of: {source: snapshot_time, transform: datetime}
-""".strip(),
-        encoding="utf-8",
-    )
-
-    mapping = load_mapping_spec(path)
-
-    assert isinstance(mapping, ObjectMappingSpec)
-    assert mapping.target_object_type == "customer"

@@ -17,8 +17,8 @@ def build_runtime(context: DemoContext, *, use_llm: bool = True) -> AgentRuntime
     registry = ToolRegistry(
         [
             make_activate_skill_tool(),
-            *make_snapshot_tools(context.actual_state, context.process_catalog),
-            *make_simulation_tools(context.actual_state, context.simulations),
+            *make_snapshot_tools(context.load_snapshot, context.process_catalog),
+            *make_simulation_tools(context.load_snapshot, context.simulations),
         ]
     )
     store = SQLRuntimeStore(context.engine)

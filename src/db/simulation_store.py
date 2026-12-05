@@ -16,18 +16,10 @@ from db.models import (
     SimulationSessionRow,
     StateSnapshotRow,
 )
-from domain.models import (
-    DataSnapshot,
-    ScenarioEvent,
-    ScenarioEventType,
-    SimulationRunResult,
-    SimulationSession,
-)
+from domain.model_types import ScenarioEventType
 from domain.simulation.engine import run_simulation
-
-
-def _utcnow() -> datetime:
-    return datetime.now(UTC)
+from domain.simulation_models import ScenarioEvent, SimulationRunResult, SimulationSession
+from domain.snapshot_models import DataSnapshot
 
 
 class SimulationService:
@@ -50,7 +42,7 @@ class SimulationService:
                     name=name,
                     description=description,
                     parent_session_id=None,
-                    created_at=_utcnow(),
+                    created_at=datetime.now(UTC),
                     state_type="simulated",
                 )
             )
@@ -93,7 +85,7 @@ class SimulationService:
                     event_type=event.event_type,
                     effective_day=event.effective_day,
                     payload=event.model_dump(mode="json")["payload"],
-                    created_at=_utcnow(),
+                    created_at=datetime.now(UTC),
                 )
             )
         return self.get_session(session_id)
@@ -101,7 +93,7 @@ class SimulationService:
     def fork_session(self, session_id: str, name: str) -> SimulationSession:
         parent = self.get_session(session_id)
         child_id = str(uuid.uuid4())
-        now = _utcnow()
+        now = datetime.now(UTC)
         with Session(self.engine) as database, database.begin():
             database.add(
                 SimulationSessionRow(
@@ -165,7 +157,7 @@ class SimulationService:
                         random_seed=result.random_seed,
                         result_hash=result.result_hash,
                         status=result.status,
-                        created_at=_utcnow(),
+                        created_at=datetime.now(UTC),
                     )
                 )
                 database.flush()

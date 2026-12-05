@@ -32,32 +32,16 @@ from db.models import (
     SupplierRow,
 )
 from db.store import DATASET_FILE_ORDER, StateStore
+from domain.order_status import (
+    PURCHASE_NODE_TO_STATUS,
+    PURCHASE_STATUS_TO_NODE,
+    SALES_NODE_TO_STATUS,
+    SALES_STATUS_TO_NODE,
+)
 from ingest.csv_ingestion import SOURCE_TYPES, parse_and_validate
 
 CUSTOM_TABLE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,60}$")
 
-SALES_STATUS_TO_NODE = {
-    "open": "receive_order",
-    "credit_review": "review_credit",
-    "approved": "approve_order",
-    "backlog": "allocate_inventory",
-    "picking": "pick_and_pack",
-    "shipped": "ship_goods",
-    "invoiced": "record_customer_invoice",
-    "paid": "collect_customer_payment",
-}
-
-PURCHASE_STATUS_TO_NODE = {
-    "evaluating": "evaluate_reorder",
-    "open": "place_purchase_order",
-    "ordered": "wait_for_supplier_delivery",
-    "received": "receive_goods",
-    "invoiced": "record_supplier_invoice",
-    "paid": "pay_supplier",
-}
-
-SALES_NODE_TO_STATUS = {node: status for status, node in SALES_STATUS_TO_NODE.items()}
-PURCHASE_NODE_TO_STATUS = {node: status for status, node in PURCHASE_STATUS_TO_NODE.items()}
 
 CANONICAL_TABLE_SPECS: dict[str, dict[str, Any]] = {
     "sales_orders": {

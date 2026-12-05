@@ -54,3 +54,25 @@ def test_agent_modules_do_not_define_standalone_sqlalchemy_tables() -> None:
                 assert node.func.id not in {"MetaData", "Table"}, (
                     f"{path} must not define standalone SQL tables; register ORM models in src/db/"
                 )
+
+
+def _imported_modules(path: Path) -> set[str]:
+    modules: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.add(node.module)
+    return modules
+
+
+def test_agent_cannot_reach_the_business_tables_write_side() -> None:
+    """Tools read snapshots through a loader; only import/edit code may write business tables."""
+
+    write_side = {"db.store", "db.table_manager", "db.actual_rows", "ingest", "sqlalchemy"}
+    for path in (SOURCE_ROOT / "agent").rglob("*.py"):
+        imported = _imported_modules(path)
+        hits = {
+            m for m in imported if m in write_side or m.split(".")[0] in {"ingest", "sqlalchemy"}
+        }
+        assert not hits, f"{path} imports write-side modules {sorted(hits)}"

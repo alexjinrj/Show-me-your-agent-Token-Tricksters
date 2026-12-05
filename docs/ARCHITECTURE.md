@@ -1,0 +1,107 @@
+# Architecture
+
+Read the [README](../README.md) first for what the app does and the source layout. This page
+covers how a request flows, where each number comes from, and the agent's internals.
+
+## 1. Startup
+
+1. `uv run app serve` (`cli/main.py`) loads `.env` and starts `uvicorn api.main:app`.
+2. `api/app.py:create_app()` runs a lifespan that:
+   - builds `DemoContext` (`api/context.py`): SQLite engine (WAL, `busy_timeout=5000`), schema,
+     seeds the demo dataset if the DB is empty, loads the two process YAMLs, and publishes the
+     first `DataSnapshot`;
+   - builds one `AgentRuntime` (`api/runtime.py`): registry with `activate_skill` + 4 tools,
+     `ToolExecutor` wired to `SQLRuntimeStore` for scope checks and audit, LLM client from env;
+   - optionally probes the LLM `/models` endpoint;
+   - on shutdown, closes the LLM HTTP clients.
+
+## 2. State model: database → snapshot → readers
+
+```text
+                     WRITE SIDE (only these change business data)
+CSV ──► ingest.parse_and_validate ──► StateStore.import_csv ──┐
+UI row edit ──► TableManager.upsert_row / delete_row ─────────┤
+                                                              ▼
+                       SQLite business tables  (= the company's current state)
+                                                              │
+                              DemoContext.refresh_base_snapshot()  → StateStore.create_snapshot
+                                                              ▼
+                       DataSnapshot  (frozen copy, content-hashed, stored by ID)
+                                                              │
+                     READ SIDE (gets a snapshot, never a database handle)
+         ┌─────────────────┬──────────────────┬───────────────┴───────────┐
+         ▼                 ▼                  ▼                           ▼
+   dashboard / tables  operation model   simulation engine      AI tools via load_snapshot(id)
+```
+
+| Layer | What it is | Who writes it |
+| :--- | :--- | :--- |
+| Business tables (`db/actual_rows.py`) | Customers, items, stock, orders… the real state | CSV import, UI edits |
+| Snapshots (`state_snapshots`, `snapshot_records`) | Frozen copies, one per publish; old ones stay readable so an agent run or a simulation session can still point at the data it used | `StateStore.create_snapshot` |
+| Side records (`db/runtime_rows.py`) | Simulation sessions/runs/results, agent runs, tool-call audit, custom tables | Scenario Lab, AI runtime, custom-table upload |
+
+Rules that keep this true:
+
+- After any write, `api/routes/data.py` calls `refresh_base_snapshot()`. New page loads and new
+  AI turns read the new snapshot; an AI turn already running keeps its own `snapshot_id`.
+- The AI runtime is given `DemoContext.load_snapshot`, a read-only function. `agent/` may not
+  import `db.store`, `db.table_manager`, `ingest` or `sqlalchemy` (architecture test).
+- Simulations receive the `DataSnapshot` object. Inside, `domain/simulation/state.py` copies it
+  into a mutable `SimulationState` working copy, so the run can change that freely. After the run
+  the snapshot is hashed again (`snapshot_fingerprint`), and `actual_state_unchanged` reports
+  whether it is still identical.
+- Exception: custom tables (user-uploaded extra tables) are not part of the snapshot. The Data &
+  BI page reads them from the database, and the AI cannot see them.
+
+## 3. Where each number comes from
+
+| Number | Defined in | Used by |
+| :--- | :--- | :--- |
+| Table rows (8 canonical tables) | `domain/snapshot_tables.build_tables` | Data & BI tables, dashboard, `query_snapshot_records` |
+| What the AI can query: datasets, column meanings, relations | `domain/data_catalog.py` (+ `dataset_query.py` to run a query) | `describe_tables`, `query_snapshot_records` |
+| Order value, backlog, overdue, fulfilment rate | `domain/business_metrics.sales_summary` | Dashboard headline, `inspect_snapshot` |
+| Reorder candidates / stock risk | `domain/business_metrics.inventory_risk` | Dashboard, `inspect_snapshot` |
+| Queues, blocked orders, drain hours, resource load | `domain/operation_model.OperationModel` | Process Model tab, `inspect_snapshot`, the 4 `process_*`/`resource_pools`/`stock_positions` AI datasets |
+| Simulation deltas | `domain/simulation/engine.run_simulation` | Scenario Lab, `run_what_if_simulation` |
+
+If the assistant and the UI ever disagree on a number, the bug is in one of these modules,
+not in the caller.
+
+## 4. HTTP API
+
+| Router | Endpoints |
+| :--- | :--- |
+| `routes/data.py` | `GET /api/overview`, `/api/processes`, `/api/v1/operation-model`, `/api/snapshot`; `/api/v1/data/` `tables`, `schemas`, `tables/{id}/template`, `tables/custom`, `tables/{id}/csv`, `tables/{id}/rows[/{key}]`, `reset` |
+| `routes/simulation.py` | `POST /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/events`, `/events/preset`, `/fork`, `/run`, `POST /api/compare` |
+| `routes/agent.py` | `POST /api/assistant`, `POST /api/assistant/stream` (SSE), `GET /api/assistant/runs/{id}`, `GET /api/assistant/status` |
+
+## 5. Agent internals (`src/agent/`)
+
+```text
+runtime.py          AgentRuntime: per-conversation lock, global concurrency cap, run()/stream()
+state.py            AgentTurnState (in-turn), TurnRecord + EvidenceDigest (cross-turn)
+core/graph.py       the LangGraph loop (diagram in the module docstring)
+core/llm.py         OpenAI-compatible client, fallback client, streaming with stream_reset
+tools/contracts.py  ToolSpec, ToolExecutionContext, RuntimeToolResult
+tools/registry.py   which tools are visible given the active skills
+tools/executor.py   one call → one audited result; error codes the model can act on
+tools/reference/    the 4 business tools (the only agent code that imports domain/db)
+skills/             SKILL.md files + activate_skill
+guardrails/         input_guard, tool_guard, output_guard, observability
+memory/store.py     digest extraction and history assembly within a character budget
+```
+
+**Turn budget** (`guardrails/input_guard.RuntimeLimits`): 8 model rounds, 16 tool calls,
+90 s, 120k context characters, 24k characters per tool result.
+
+**Streaming and cancellation.** `stream()` runs the graph in a worker thread. `bind_turn_io`
+attaches an event sink (tokens, `tool_start`, `tool_result`, `stream_reset`) and a cancel flag
+for that thread. When the browser disconnects, the flag is set and the loop stops before the
+next model call or tool batch.
+
+**Fallback.** If the primary LLM fails before emitting any token, the fallback model answers
+silently. If it fails mid-answer, a `stream_reset` event tells the frontend to clear the
+partial bubble first.
+
+**Concurrency.** A second request on the same `conversation_id` while one is running gets
+HTTP 409; up to 4 different conversations run in parallel.

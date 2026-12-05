@@ -8,13 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent.tools.contracts import ToolExecutionContext, ToolSpec
 from db.simulation_store import SimulationService
-from db.store import StateStore
-from domain.models import ScenarioEvent
 from domain.serialization import canonical_data
 from domain.simulation.scenarios import (
     expedited_supplier_delivery,
     warehouse_capacity_increase,
 )
+from domain.simulation_models import ScenarioEvent
+from domain.snapshot_models import DataSnapshot, SnapshotLoader, snapshot_fingerprint
 
 
 class WhatIfSimulationInput(BaseModel):
@@ -42,16 +42,13 @@ class WhatIfSimulationInput(BaseModel):
     @model_validator(mode="after")
     def require_at_least_one_intervention(self) -> WhatIfSimulationInput:
         if self.warehouse_additional_workers is None and self.expedite_po_days is None:
-            raise ValueError(
-                "Specify warehouse_additional_workers and/or expedite_po_days."
-            )
+            raise ValueError("Specify warehouse_additional_workers and/or expedite_po_days.")
         return self
 
 
-def _resolve_target_po(store: StateStore, snapshot_id: str, requested_po: str | None) -> str:
+def _resolve_target_po(snapshot: DataSnapshot, requested_po: str | None) -> str:
     if requested_po:
         return requested_po
-    snapshot = store.load_snapshot(snapshot_id)
     for rec in snapshot.records:
         if (
             rec.record_type == "business_object"
@@ -63,7 +60,7 @@ def _resolve_target_po(store: StateStore, snapshot_id: str, requested_po: str | 
 
 
 def make_simulation_tools(
-    store: StateStore,
+    load_snapshot: SnapshotLoader,
     simulations: SimulationService,
 ) -> tuple[ToolSpec[Any]]:
     """Construct the reference isolated what-if simulation tool (`run_what_if_simulation`)."""
@@ -72,9 +69,9 @@ def make_simulation_tools(
         inp: WhatIfSimulationInput,
         ctx: ToolExecutionContext,
     ) -> dict[str, Any]:
-        # Step 1: Load detached immutable DataSnapshot and capture Actual State hash before running.
-        snapshot = store.load_snapshot(ctx.snapshot_id)
-        actual_hash_before = snapshot.manifest.content_hash
+        # Step 1: Load the frozen snapshot once; both runs read this same object.
+        snapshot = load_snapshot(ctx.snapshot_id)
+        fingerprint_before = snapshot_fingerprint(snapshot)
 
         # Step 2: Create isolated Baseline session and fork Alternative session on same snapshot.
         baseline_session = simulations.create_session(
@@ -100,7 +97,7 @@ def make_simulation_tools(
                 }
             )
         if inp.expedite_po_days is not None:
-            po_num = _resolve_target_po(store, ctx.snapshot_id, inp.purchase_order_number)
+            po_num = _resolve_target_po(snapshot, inp.purchase_order_number)
             ev = expedited_supplier_delivery(po_num, days=inp.expedite_po_days)
             events_to_add.append(ev)
             assumptions.append(
@@ -129,9 +126,8 @@ def make_simulation_tools(
         )
         comparison = simulations.compare_runs(baseline_run, alternative_run)
 
-        # Step 5: Verify Actual State immutability and compute concise deterministic verdict.
-        actual_hash_after = store.load_snapshot(ctx.snapshot_id).manifest.content_hash
-        actual_unchanged = actual_hash_before == actual_hash_after
+        # Step 5: Prove the runs did not touch the data they were given, then summarise.
+        actual_unchanged = snapshot_fingerprint(snapshot) == fingerprint_before
 
         wait_diff = comparison.get("average_waiting_hours", {}).get("difference", "0")
         backlog_diff = comparison.get("ending_backlog", {}).get("difference", "0")
@@ -145,7 +141,7 @@ def make_simulation_tools(
             canonical_data(
                 {
                     "snapshot_id": ctx.snapshot_id,
-                    "snapshot_hash": actual_hash_before,
+                    "snapshot_hash": snapshot.manifest.content_hash,
                     "state_type": "simulated",
                     "actual_state_unchanged": actual_unchanged,
                     "horizon_days": inp.horizon_days,

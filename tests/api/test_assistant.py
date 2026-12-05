@@ -43,6 +43,7 @@ def test_assistant_carries_context_ids_and_status(client: TestClient) -> None:
     tool_names = {t["name"] for t in status["tools"]}
     assert tool_names == {
         "activate_skill",
+        "describe_tables",
         "inspect_snapshot",
         "query_snapshot_records",
         "run_what_if_simulation",

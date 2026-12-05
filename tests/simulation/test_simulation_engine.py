@@ -8,7 +8,6 @@ from pathlib import Path
 import yaml
 
 from db.store import StateStore, commit_demo_files
-from domain.models import DataSnapshot, ScenarioEvent
 from domain.simulation import (
     expedited_supplier_delivery,
     inventory_replenishment,
@@ -16,6 +15,8 @@ from domain.simulation import (
     snapshot_to_state,
     warehouse_capacity_increase,
 )
+from domain.simulation_models import ScenarioEvent
+from domain.snapshot_models import DataSnapshot
 
 ORDER = (
     "customers",
@@ -46,16 +47,15 @@ def test_snapshot_adapter_is_deeply_isolated(service: StateStore, demo_path: Pat
     assert bundle.model_dump(mode="python") == before
 
 
-def test_snapshot_adapter_exposes_reusable_object_centric_state(
+def test_snapshot_adapter_builds_simulated_working_copy(
     service: StateStore, demo_path: Path
 ) -> None:
     state = snapshot_to_state(snapshot(service, demo_path))
-    enterprise_state = state.enterprise_state(Decimal("0"))
 
-    assert enterprise_state.state_type == "simulated"
     assert state.records_of_type("inventory_position")
     assert state.records_of_type("sales_order")
-    assert all(record.record_kind == "object" for record in enterprise_state.records.values())
+    assert all(record.record_kind == "object" for record in state.records.values())
+    assert all(record.state_type == "simulated" for record in state.records.values())
 
 
 def test_reproducibility_and_actual_state_immutability(

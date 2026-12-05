@@ -7,7 +7,7 @@ from typing import Any, cast
 import yaml
 from pydantic import ValidationError
 
-from domain.models import ProcessId
+from domain.model_types import ProcessId
 from domain.processes import ProcessDefinition
 from domain.serialization import canonical_hash
 

@@ -5,30 +5,9 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal, cast
 
-from domain.models import (
-    ActivityRunStatus,
-    DataSnapshot,
-    EnterpriseState,
-    StateRecord,
-    StateRecordChange,
-)
 from domain.serialization import canonical_hash
-
-ACTIVITY_ID_MIGRATION = {
-    "order_received": "receive_order",
-    "credit_review": "review_credit",
-    "order_approved": "approve_order",
-    "inventory_allocated": "allocate_inventory",
-    "shipped": "ship_goods",
-    "invoiced": "record_customer_invoice",
-    "paid": "collect_customer_payment",
-    "reorder_triggered": "evaluate_reorder",
-    "purchase_order_placed": "place_purchase_order",
-    "supplier_lead_time": "wait_for_supplier_delivery",
-    "goods_received": "receive_goods",
-    "supplier_invoice_recorded": "record_supplier_invoice",
-    "supplier_paid": "pay_supplier",
-}
+from domain.snapshot_models import DataSnapshot
+from domain.state_models import ActivityRunStatus, StateRecord, StateRecordChange
 
 
 def _decimal(value: object) -> Decimal:
@@ -37,7 +16,7 @@ def _decimal(value: object) -> Decimal:
 
 @dataclass
 class SimulationState:
-    """Mutable runtime store that publishes immutable EnterpriseState versions."""
+    """The simulator's mutable working copy of the business, built from a DataSnapshot."""
 
     scope_id: str
     project_id: str
@@ -175,18 +154,21 @@ class SimulationState:
         self.update(record_id, "status", "running")
         self.update(record_id, "started_hour", simulated_hour)
 
-    def enterprise_state(self, simulated_hour: Decimal) -> EnterpriseState:
-        return EnterpriseState(
-            scope_id=self.scope_id,
-            project_id=self.project_id,
-            state_version=self.state_version,
-            simulated_hour=simulated_hour,
-            records=dict(self.records),
-            state_type="simulated",
-        )
-
     def state_hash(self, simulated_hour: Decimal) -> str:
-        return canonical_hash(self.enterprise_state(simulated_hour))
+        """Fingerprint of the working copy at one checkpoint (kept byte-compatible)."""
+
+        return canonical_hash(
+            {
+                "scope_id": self.scope_id,
+                "project_id": self.project_id,
+                "state_version": self.state_version,
+                "simulated_hour": simulated_hour,
+                "as_of_time": None,
+                "process_definition_hash": None,
+                "records": self.records,
+                "state_type": "simulated",
+            }
+        )
 
     def active_activities(self) -> tuple[ActivityRunStatus, ...]:
         return tuple(
@@ -283,9 +265,7 @@ def snapshot_to_state(
                 **data,
                 "sku": str(details.get("sku", "")),
                 "due_at": details.get("due_date", data["entered_node_at"]),
-                "current_activity_id": ACTIVITY_ID_MIGRATION.get(
-                    str(data["current_node_id"]), str(data["current_node_id"])
-                ),
+                "current_activity_id": str(data["current_node_id"]),
             }
         records[record_id] = StateRecord(
             record_id=record_id,
@@ -328,23 +308,5 @@ def snapshot_to_state(
         missing_resources = sorted(required_resources - state.resource_capacities.keys())
         if missing_resources:
             raise ValueError(f"snapshot is missing resource capacity: {missing_resources}")
-    state.drain_checkpoint_changes()
-    return state
-
-
-def enterprise_state_to_simulation_state(source: EnterpriseState) -> SimulationState:
-    """Detach a canonical EnterpriseState without involving persisted snapshot tables."""
-
-    snapshot = source.snapshot(include_history=False)
-    records = {
-        record_id: record.model_copy(update={"state_type": "simulated"}, deep=True)
-        for record_id, record in snapshot.records.items()
-    }
-    state = SimulationState(
-        scope_id=snapshot.scope_id,
-        project_id=snapshot.project_id,
-        records=records,
-        state_version=snapshot.state_version,
-    )
     state.drain_checkpoint_changes()
     return state

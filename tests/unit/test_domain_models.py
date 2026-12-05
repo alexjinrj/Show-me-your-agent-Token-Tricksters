@@ -6,18 +6,10 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from domain import (
-    BusinessObject,
-    Customer,
-    DataSnapshot,
-    ScenarioEvent,
-    SimulationRunResult,
-    SnapshotMeta,
-    SnapshotRecord,
-    canonical_data,
-    canonical_hash,
-    canonical_json,
-)
+from domain.serialization import canonical_data, canonical_hash, canonical_json
+from domain.simulation_models import ScenarioEvent, SimulationRunResult
+from domain.snapshot_models import DataSnapshot, SnapshotMeta, SnapshotRecord
+from domain.source_models import BusinessObject, Customer
 
 UUIDS = {
     "customer": "d737346b-034a-4dc2-9698-0f5d181954d3",

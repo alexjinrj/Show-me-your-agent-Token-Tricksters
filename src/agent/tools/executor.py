@@ -1,4 +1,15 @@
-"""Bounded ToolExecutor supporting parallel read-only fan-out and argument self-correction."""
+"""ToolExecutor: turn one LLM tool call into one audited ``RuntimeToolResult``.
+
+Every failure becomes an error *result* (never an exception), so the model can read the
+error code and fix its own arguments on the next round:
+
+    INVALID_ARGUMENTS  bad JSON, schema violation, or a handler ``ValueError``
+    UNKNOWN_TOOL       name not registered
+    SKILL_NOT_ACTIVE   tool belongs to a skill the model has not activated yet
+    ACCESS_DENIED      tool's access mode is not allowed for the agent
+    SCOPE_REJECTED     arguments reference a snapshot/session outside this request
+    TOOL_FAILED        unexpected handler crash (details hidden from the model)
+"""
 
 from __future__ import annotations
 
@@ -10,29 +21,82 @@ from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from agent.guardrails.input_guard import ALLOWED_AGENT_ACCESS
 from agent.tools.contracts import RuntimeToolResult, ToolExecutionContext, ToolSpec
 from agent.tools.registry import ToolRegistry
 
+ScopeCheck = Callable[[dict[str, Any], str], None]
+AuditSink = Callable[[RuntimeToolResult, dict[str, Any], str, int], None]
+BatchItem = tuple[RuntimeToolResult, dict[str, Any], ToolSpec[Any] | None]
 
-def _format_validation_error(exc: ValidationError) -> str:
-    parts = [
-        f"{'.'.join(str(loc) for loc in err.get('loc', ()))}: {err.get('msg', 'invalid')}"
-        for err in exc.errors()[:5]
-    ]
-    return "Invalid tool arguments: " + "; ".join(parts)
+
+class ToolRejected(Exception):
+    """A call refused before or during execution, carrying the error code for the model."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _parse_arguments(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if not isinstance(raw, str):
+        raise ToolRejected(
+            "INVALID_ARGUMENTS", "Tool arguments must be a JSON object string or dict"
+        )
+    try:
+        loaded = json.loads(raw or "{}")
+    except ValueError as exc:
+        raise ToolRejected("INVALID_ARGUMENTS", f"Malformed JSON arguments: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise ToolRejected(
+            "INVALID_ARGUMENTS",
+            "Malformed JSON arguments: Tool arguments JSON must decode to an object",
+        )
+    return loaded
+
+
+def _validate(spec: ToolSpec[Any], args: dict[str, Any]) -> BaseModel:
+    try:
+        validated: BaseModel = spec.input_model.model_validate(args)
+    except ValidationError as exc:
+        details = "; ".join(
+            f"{'.'.join(str(loc) for loc in err.get('loc', ()))}: {err.get('msg', 'invalid')}"
+            for err in exc.errors()[:5]
+        )
+        raise ToolRejected("INVALID_ARGUMENTS", f"Invalid tool arguments: {details}") from exc
+    return validated
+
+
+def _unpack_call(call: dict[str, Any]) -> tuple[str, str, Any]:
+    func = call.get("function") if isinstance(call, dict) else None
+    func = func if isinstance(func, dict) else {}
+    return str(call.get("id") or uuid4()), str(func.get("name") or ""), func.get("arguments")
+
+
+def _reference_id(data: dict[str, Any], fallback: str) -> str:
+    """The most specific ID in a result, used as the audit row's reference."""
+
+    for key in ("alternative_run_id", "baseline_run_id", "simulation_run_id", "activated_skill"):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
+    snapshot_id = data.get("snapshot_id")
+    return snapshot_id if isinstance(snapshot_id, str) and snapshot_id else fallback
 
 
 class ToolExecutor:
-    """Execute bounded tools with dynamic context injection, parallel reads, and single audit."""
+    """Execute tool calls with live context injection, parallel reads, and one audit row each."""
 
     def __init__(
         self,
         registry: ToolRegistry,
-        scope_check: Callable[[dict[str, Any], str], None],
-        audit: Callable[[RuntimeToolResult, dict[str, Any], str, int], None] | None = None,
+        scope_check: ScopeCheck,
+        audit: AuditSink | None = None,
         *,
         max_workers: int = 4,
     ) -> None:
@@ -40,6 +104,22 @@ class ToolExecutor:
         self.scope_check = scope_check
         self.audit = audit
         self.max_workers = max(1, max_workers)
+
+    def _authorize(self, name: str, active_skills: Sequence[str] | None) -> ToolSpec[Any]:
+        spec = self.registry.get(name)
+        if spec is None:
+            raise ToolRejected("UNKNOWN_TOOL", f"Tool {name!r} is not registered.")
+        if active_skills is not None:
+            unlocked = {"core", *(skill for skill in active_skills if skill)}
+            if not unlocked.intersection(spec.skill_tags):
+                required = ", ".join(spec.skill_tags)
+                raise ToolRejected(
+                    "SKILL_NOT_ACTIVE",
+                    f"Call activate_skill({required!r}) before calling {spec.name}.",
+                )
+        if spec.access not in ALLOWED_AGENT_ACCESS:
+            raise ToolRejected("ACCESS_DENIED", "Tool access mode is not permitted.")
+        return spec
 
     def execute_one(
         self,
@@ -50,159 +130,43 @@ class ToolExecutor:
         ctx: ToolExecutionContext,
         active_skills: Sequence[str] | None = None,
     ) -> tuple[RuntimeToolResult, dict[str, Any]]:
-        """Parse/validate one call, enforce skill/scope guards, execute handler, and audit."""
+        """Parse → authorize → validate → scope-check → run → audit."""
 
         started = perf_counter()
-        parsed_args: dict[str, Any] = {}
-
-        # Step 1: Parse raw JSON arguments cleanly so bad LLM JSON returns self-correction error.
-        if isinstance(raw_arguments, dict):
-            parsed_args = dict(raw_arguments)
-        elif isinstance(raw_arguments, str):
-            try:
-                loaded = json.loads(raw_arguments or "{}")
-                if not isinstance(loaded, dict):
-                    raise ValueError("Tool arguments JSON must decode to an object")
-                parsed_args = loaded
-            except ValueError as exc:
-                result = RuntimeToolResult(
-                    tool_call_id=call_id,
-                    tool_name=tool_name or "unknown",
-                    status="error",
-                    snapshot_id=ctx.snapshot_id,
-                    error_code="INVALID_ARGUMENTS",
-                    error_message=f"Malformed JSON arguments: {exc}",
-                )
-                self._emit_audit(result, {}, ctx.agent_run_id, started)
-                return result, {}
-        else:
-            result = RuntimeToolResult(
-                tool_call_id=call_id,
-                tool_name=tool_name or "unknown",
-                status="error",
-                snapshot_id=ctx.snapshot_id,
-                error_code="INVALID_ARGUMENTS",
-                error_message="Tool arguments must be a JSON object string or dict",
-            )
-            self._emit_audit(result, {}, ctx.agent_run_id, started)
-            return result, {}
-
-        # Step 2: Resolve ToolSpec and verify access + skill unlock policy.
         spec = self.registry.get(tool_name)
-        if spec is None:
+        args: dict[str, Any] = {}
+
+        def finish(**fields: Any) -> tuple[RuntimeToolResult, dict[str, Any]]:
+            if spec is not None:
+                fields.update(access=spec.access, state_type=spec.state_type)
             result = RuntimeToolResult(
                 tool_call_id=call_id,
-                tool_name=tool_name or "unknown",
-                status="error",
+                tool_name=spec.name if spec else (tool_name or "unknown"),
+                status="error" if "error_code" in fields else "ok",
                 snapshot_id=ctx.snapshot_id,
-                error_code="UNKNOWN_TOOL",
-                error_message=f"Tool {tool_name!r} is not registered.",
+                **fields,
             )
-            self._emit_audit(result, parsed_args, ctx.agent_run_id, started)
-            return result, parsed_args
+            if self.audit is not None:
+                elapsed_ms = int((perf_counter() - started) * 1000)
+                self.audit(result, args, ctx.agent_run_id, elapsed_ms)
+            return result, args
 
-        if active_skills is not None:
-            allowed_tags = {"core", *(skill for skill in active_skills if skill)}
-            if not any(tag in allowed_tags for tag in spec.skill_tags):
-                required = ", ".join(spec.skill_tags)
-                result = RuntimeToolResult(
-                    tool_call_id=call_id,
-                    tool_name=spec.name,
-                    status="error",
-                    access=spec.access,
-                    state_type=spec.state_type,
-                    snapshot_id=ctx.snapshot_id,
-                    error_code="SKILL_NOT_ACTIVE",
-                    error_message=f"Call activate_skill({required!r}) before calling {spec.name}.",
-                )
-                self._emit_audit(result, parsed_args, ctx.agent_run_id, started)
-                return result, parsed_args
-
-        if spec.access not in ALLOWED_AGENT_ACCESS:
-            result = RuntimeToolResult(
-                tool_call_id=call_id,
-                tool_name=spec.name,
-                status="error",
-                access=spec.access,
-                state_type=spec.state_type,
-                snapshot_id=ctx.snapshot_id,
-                error_code="ACCESS_DENIED",
-                error_message="Tool access mode is not permitted.",
-            )
-            self._emit_audit(result, parsed_args, ctx.agent_run_id, started)
-            return result, parsed_args
-
-        # Step 3: Validate against typed Pydantic input_model + verify snapshot scope.
         try:
-            validated = spec.input_model.model_validate(parsed_args)
-            self.scope_check(parsed_args, ctx.snapshot_id)
-        except ValidationError as exc:
-            result = RuntimeToolResult(
-                tool_call_id=call_id,
-                tool_name=spec.name,
-                status="error",
-                access=spec.access,
-                state_type=spec.state_type,
-                snapshot_id=ctx.snapshot_id,
-                error_code="INVALID_ARGUMENTS",
-                error_message=_format_validation_error(exc)[:300],
-            )
-            self._emit_audit(result, parsed_args, ctx.agent_run_id, started)
-            return result, parsed_args
-        except ValueError as exc:
-            result = RuntimeToolResult(
-                tool_call_id=call_id,
-                tool_name=spec.name,
-                status="error",
-                access=spec.access,
-                state_type=spec.state_type,
-                snapshot_id=ctx.snapshot_id,
-                error_code="SCOPE_REJECTED",
-                error_message=str(exc)[:300],
-            )
-            self._emit_audit(result, parsed_args, ctx.agent_run_id, started)
-            return result, parsed_args
-
-        # Step 4: Invoke the strongly-typed tool handler with live ToolExecutionContext.
-        try:
-            raw_data = spec.handler(validated, ctx)
-            reference_id = self._pick_reference_id(raw_data, ctx.snapshot_id)
-            result = RuntimeToolResult(
-                tool_call_id=call_id,
-                tool_name=spec.name,
-                status="ok",
-                access=spec.access,
-                state_type=spec.state_type,
-                snapshot_id=ctx.snapshot_id,
-                reference_id=reference_id,
-                data=raw_data,
-            )
-        except ValueError as exc:
-            result = RuntimeToolResult(
-                tool_call_id=call_id,
-                tool_name=spec.name,
-                status="error",
-                access=spec.access,
-                state_type=spec.state_type,
-                snapshot_id=ctx.snapshot_id,
-                error_code="INVALID_ARGUMENTS",
-                error_message=str(exc)[:300],
-            )
-        except Exception:
-            # Never expose raw SQL tracebacks or host paths to the model/browser.
-            result = RuntimeToolResult(
-                tool_call_id=call_id,
-                tool_name=spec.name,
-                status="error",
-                access=spec.access,
-                state_type=spec.state_type,
-                snapshot_id=ctx.snapshot_id,
-                error_code="TOOL_FAILED",
-                error_message="Business tool execution failed.",
-            )
-
-        self._emit_audit(result, parsed_args, ctx.agent_run_id, started)
-        return result, parsed_args
+            args = _parse_arguments(raw_arguments)
+            spec = self._authorize(tool_name, active_skills)
+            validated = _validate(spec, args)
+            try:
+                self.scope_check(args, ctx.snapshot_id)
+            except ValueError as exc:
+                raise ToolRejected("SCOPE_REJECTED", str(exc)) from exc
+            data = spec.handler(validated, ctx)
+        except ToolRejected as exc:
+            return finish(error_code=exc.code, error_message=exc.message[:300])
+        except ValueError as exc:  # handler says the arguments make no sense for this data
+            return finish(error_code="INVALID_ARGUMENTS", error_message=str(exc)[:300])
+        except Exception:  # never leak SQL tracebacks or host paths to the model/browser
+            return finish(error_code="TOOL_FAILED", error_message="Business tool execution failed.")
+        return finish(data=data, reference_id=_reference_id(data, ctx.snapshot_id))
 
     def execute_batch(
         self,
@@ -211,79 +175,33 @@ class ToolExecutor:
         ctx: ToolExecutionContext,
         active_skills: Sequence[str] | None = None,
         cancel_event: Event | None = None,
-    ) -> list[tuple[RuntimeToolResult, dict[str, Any], ToolSpec[Any] | None]]:
-        """Execute pending calls in parallel when all are read-only, preserving call order."""
+    ) -> list[BatchItem]:
+        """Run one round of calls in order. Pure-read batches fan out to a thread pool."""
 
-        if not calls:
-            return []
+        requests = [_unpack_call(call) for call in calls]
+        specs = [self.registry.get(name) for _, name, _ in requests]
 
-        parsed_requests: list[tuple[str, str, Any, ToolSpec[Any] | None]] = []
-        all_parallel_reads = True
-        for raw_call in calls:
-            func = raw_call.get("function") if isinstance(raw_call, dict) else None
-            name = str(func.get("name") or "") if isinstance(func, dict) else ""
-            raw_args = func.get("arguments") if isinstance(func, dict) else "{}"
-            call_id = str(raw_call.get("id") or uuid4())
-            spec = self.registry.get(name)
-            if spec is None or spec.access != "read" or name == "activate_skill":
-                all_parallel_reads = False
-            parsed_requests.append((call_id, name, raw_args, spec))
-
-        if all_parallel_reads and len(parsed_requests) > 1:
-            workers = min(self.max_workers, len(parsed_requests))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [
-                    pool.submit(
-                        self.execute_one,
-                        call_id=call_id,
-                        tool_name=name,
-                        raw_arguments=raw_args,
-                        ctx=ctx,
-                        active_skills=active_skills,
-                    )
-                    for call_id, name, raw_args, _ in parsed_requests
-                ]
-                ordered: list[tuple[RuntimeToolResult, dict[str, Any], ToolSpec[Any] | None]] = []
-                for idx, future in enumerate(futures):
-                    res, args_dict = future.result()
-                    ordered.append((res, args_dict, parsed_requests[idx][3]))
-                return ordered
-
-        results: list[tuple[RuntimeToolResult, dict[str, Any], ToolSpec[Any] | None]] = []
-        for call_id, name, raw_args, spec in parsed_requests:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            res, args_dict = self.execute_one(
+        def run(request: tuple[str, str, Any]) -> tuple[RuntimeToolResult, dict[str, Any]]:
+            call_id, name, raw_args = request
+            return self.execute_one(
                 call_id=call_id,
                 tool_name=name,
                 raw_arguments=raw_args,
                 ctx=ctx,
                 active_skills=active_skills,
             )
-            results.append((res, args_dict, spec))
-        return results
 
-    def _emit_audit(
-        self,
-        result: RuntimeToolResult,
-        arguments: dict[str, Any],
-        run_id: str,
-        started: float,
-    ) -> None:
-        if self.audit is not None:
-            elapsed_ms = int((perf_counter() - started) * 1000)
-            self.audit(result, arguments, run_id, elapsed_ms)
-
-    @staticmethod
-    def _pick_reference_id(data: dict[str, Any], fallback_snapshot_id: str) -> str:
-        for key in (
-            "alternative_run_id",
-            "baseline_run_id",
-            "simulation_run_id",
-            "activated_skill",
-            "snapshot_id",
-        ):
-            val = data.get(key)
-            if isinstance(val, str) and val:
-                return val
-        return fallback_snapshot_id
+        all_reads = all(
+            spec is not None and spec.access == "read" and spec.name != "activate_skill"
+            for spec in specs
+        )
+        if all_reads and len(requests) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(requests))) as pool:
+                outcomes = list(pool.map(run, requests))
+        else:
+            outcomes = []
+            for request in requests:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                outcomes.append(run(request))
+        return [(result, args, spec) for (result, args), spec in zip(outcomes, specs, strict=False)]

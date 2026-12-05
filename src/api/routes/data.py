@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import secrets
-from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -166,39 +165,11 @@ def get_operation_model(context: ContextDependency) -> dict[str, Any]:
 
 @reference_router.get("/snapshot")
 def get_snapshot(context: ContextDependency) -> dict[str, Any]:
-    """Return base snapshot manifest, table counts, opening balances, and inventory summary."""
+    """Return the base snapshot manifest, table row counts, and dataset provenance."""
 
-    # Step 1: Load the immutable base snapshot and count records per domain type.
-    bundle = context.base_snapshot()
-    record_type_counts = Counter(record.record_type for record in bundle.records)
-
-    # Step 2: Project opening balance and inventory entries for lineage display.
-    opening_balances = [
-        {
-            "account_code": record.data["account_code"],
-            "amount": record.data["amount"],
-            "currency": record.data["currency"],
-        }
-        for record in bundle.records
-        if record.record_type == "balance"
-    ]
-    opening_inventory = [
-        {
-            "item_id": record.data["item_id"],
-            "warehouse": record.data["warehouse"],
-            "quantity": record.data["quantity"],
-        }
-        for record in bundle.records
-        if record.record_type == "inventory"
-    ]
-
-    # Step 3: Return snapshot metadata alongside source manifest provenance.
     return {
-        "manifest": bundle.manifest.model_dump(mode="python"),
+        "manifest": context.base_manifest().model_dump(mode="python"),
         "counts": context.counts(),
-        "record_type_counts": dict(sorted(record_type_counts.items())),
-        "opening_balances": opening_balances,
-        "opening_inventory": opening_inventory,
         "source_manifest": context.source_manifest,
     }
 
@@ -332,9 +303,7 @@ def create_table_row(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    snapshot = (
-        _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
-    )
+    snapshot = _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
     return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
 
 
@@ -359,9 +328,7 @@ def update_table_row(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    snapshot = (
-        _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
-    )
+    snapshot = _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
     return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
 
 
@@ -381,9 +348,7 @@ def delete_table_row(
     except ValueError as exc:
         status = 404 if "not found" in str(exc).lower() else 409
         raise HTTPException(status_code=status, detail=str(exc)) from exc
-    snapshot = (
-        _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
-    )
+    snapshot = _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
     return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
 
 
@@ -408,6 +373,6 @@ def reset_demo_dataset(
     context.source_manifest = result["source_manifest"]
     snapshot = _refresh_snapshot(
         context,
-        as_of=context.actual_state.latest_business_timestamp(),
+        as_of=context.store.latest_business_timestamp(),
     )
     return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}

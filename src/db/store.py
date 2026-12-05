@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import uuid
 from collections.abc import Iterable
@@ -26,16 +25,10 @@ from db.models import (
     StateSnapshotRow,
     SupplierRow,
 )
-from domain.models import (
-    DataSnapshot,
-    EnterpriseState,
-    ProcessId,
-    SnapshotMeta,
-    SnapshotRecord,
-    StateRecord,
-)
-from domain.simulation.process_runtime import load_runtime_process_catalog
-from domain.simulation.state import snapshot_to_state
+from domain.model_types import ProcessId
+from domain.order_status import status_to_node
+from domain.serialization import canonical_hash, canonical_json
+from domain.snapshot_models import DataSnapshot, SnapshotMeta, SnapshotRecord
 from ingest.csv_ingestion import (
     SourceInspection,
     ValidationReport,
@@ -51,24 +44,6 @@ def _id(*parts: object) -> str:
     return str(uuid.uuid5(NAMESPACE, ":".join(str(part) for part in parts)))
 
 
-def _json_default(value: object) -> str:
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, Decimal):
-        return str(value)
-    raise TypeError(f"cannot encode {type(value)!r}")
-
-
-def _canonical_json(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=_json_default)
-
-
-def _hash(value: object) -> str:
-    return hashlib.sha256(_canonical_json(value).encode()).hexdigest()
-
-
-def _utcnow() -> datetime:
-    return datetime.now(UTC)
 
 
 def _to_storage_time(value: datetime) -> datetime:
@@ -118,14 +93,14 @@ class StateStore:
             default_data_origin=default_data_origin,
             default_business_timestamp=default_business_timestamp,
         )
-        now = _utcnow()
+        now = datetime.now(UTC)
         source_file_id = _id("source-file", inspection.sha256)
         run_id = _id(
             "ingestion-run",
             inspection.sha256,
             source_type,
             mapping_version,
-            _hash(report.rows),
+            canonical_hash(report.rows),
         )
         with Session(self.engine) as session, session.begin():
             source = session.get(SourceFileRow, source_file_id)
@@ -141,8 +116,8 @@ class StateStore:
                     )
                 )
             run = session.get(IngestionRunRow, run_id)
-            serialized_rows = json.loads(_canonical_json(report.rows))
-            serialized_report = json.loads(_canonical_json(report.model_dump(exclude={"rows"})))
+            serialized_rows = json.loads(canonical_json(report.rows))
+            serialized_report = json.loads(canonical_json(report.model_dump(exclude={"rows"})))
             if run is None:
                 session.add(
                     IngestionRunRow(
@@ -225,7 +200,7 @@ class StateStore:
             source = session.get(SourceFileRow, run.source_file_id)
             if source is None:
                 raise RuntimeError("source file lineage is missing")
-            now = _utcnow()
+            now = datetime.now(UTC)
             for row in run.staged_rows:
                 self._commit_row(session, run, source, row, now)
             run.idempotency_key = idempotency_key
@@ -400,25 +375,7 @@ class StateStore:
         quantity = Decimal(row["quantity"])
         amount = quantity * Decimal(row[price_field])
         status = row["status"]
-        sales_node_map = {
-            "open": "receive_order",
-            "credit_review": "review_credit",
-            "approved": "approve_order",
-            "backlog": "allocate_inventory",
-            "picking": "pick_and_pack",
-            "shipped": "ship_goods",
-            "invoiced": "record_customer_invoice",
-            "paid": "collect_customer_payment",
-        }
-        purchase_node_map = {
-            "evaluating": "evaluate_reorder",
-            "open": "place_purchase_order",
-            "ordered": "wait_for_supplier_delivery",
-            "received": "receive_goods",
-            "invoiced": "record_supplier_invoice",
-            "paid": "pay_supplier",
-        }
-        node_map = sales_node_map if is_sales else purchase_node_map
+        node_map = status_to_node(is_sales=is_sales)
         if status not in node_map:
             raise ValueError(f"unsupported {object_type} status: {status!r}")
         session.add(
@@ -466,80 +423,7 @@ class StateStore:
         )
 
     def actual_state_hash(self) -> str:
-        return _hash(self._snapshot_content())
-
-    def get_enterprise_state(
-        self,
-        as_of_time: datetime,
-        company_id: str = "SG-SME-001",
-    ) -> EnterpriseState:
-        """Build the canonical state document without persisting a separate snapshot."""
-
-        if as_of_time.tzinfo is None:
-            raise ValueError("as_of_time must be timezone-aware")
-        normalized = _from_storage_time(_to_storage_time(as_of_time))
-        serialized = self._snapshot_content(normalized)
-        content_hash = _hash(serialized)
-        bundle = DataSnapshot(
-            manifest=SnapshotMeta(
-                snapshot_id=_id(
-                    "enterprise-state", company_id, normalized.isoformat(), content_hash
-                ),
-                company_id=company_id,
-                as_of_time=normalized,
-                created_at=normalized,
-                source_event_watermark=None,
-                process_definition_versions={"order_to_cash": 2, "procure_to_pay": 2},
-                content_hash=content_hash,
-            ),
-            records=tuple(
-                SnapshotRecord(
-                    record_type=record["record_type"],
-                    record_key=record["record_key"],
-                    data=record["data"],
-                )
-                for record in serialized
-            ),
-        )
-        simulation_state = snapshot_to_state(bundle, require_simulation_readiness=False)
-        actual_records = {
-            record_id: record.model_copy(update={"state_type": "actual"}, deep=True)
-            for record_id, record in simulation_state.records.items()
-        }
-        with Session(self.engine) as session:
-            event_rows = session.scalars(
-                select(BusinessEventRow)
-                .where(BusinessEventRow.business_timestamp <= _to_storage_time(normalized))
-                .order_by(BusinessEventRow.business_timestamp, BusinessEventRow.id)
-            ).all()
-            for row in event_rows:
-                actual_records[row.id] = StateRecord(
-                    record_id=row.id,
-                    record_kind="event",
-                    record_type=row.event_type,
-                    project_id=company_id,
-                    data={
-                        "occurred_at": _from_storage_time(row.business_timestamp),
-                        "source_system": row.source_system,
-                        "source_record_id": row.source_record_id,
-                        "mapping_version": row.mapping_version,
-                        "data_origin": row.data_origin,
-                        "semantic_status": "baseline",
-                        "payload": json.loads(_canonical_json(row.payload)),
-                    },
-                    references=(row.object_id,),
-                    state_type="actual",
-                )
-        process_catalog = load_runtime_process_catalog()
-        return EnterpriseState(
-            scope_id=bundle.manifest.snapshot_id,
-            project_id=company_id,
-            state_version=0,
-            as_of_time=normalized,
-            process_definition_hash=process_catalog.content_hash,
-            records=actual_records,
-            state_type="actual",
-        )
+        return canonical_hash(self._snapshot_content())
 
     def _snapshot_content(self, as_of_time: datetime | None = None) -> list[dict[str, Any]]:
         lineage_fields = (
@@ -639,7 +523,7 @@ class StateStore:
                     BusinessEventRow.business_timestamp <= _to_storage_time(as_of_time)
                 )
             order_payloads = {
-                row.object_id: json.loads(_canonical_json(row.payload))
+                row.object_id: json.loads(canonical_json(row.payload))
                 for row in session.scalars(event_statement).all()
                 if row.object_type in {"sales_order", "purchase_order"}
             }
@@ -647,7 +531,7 @@ class StateStore:
                 if record["record_type"] == "business_object":
                     record["data"]["details"] = order_payloads.get(record["data"]["id"], {})
         records.sort(key=lambda value: (value["record_type"], value["record_key"]))
-        return cast(list[dict[str, Any]], json.loads(_canonical_json(records)))
+        return cast(list[dict[str, Any]], json.loads(canonical_json(records)))
 
     def create_snapshot(
         self, as_of_time: datetime, company_id: str = "SG-SME-001"
@@ -657,9 +541,9 @@ class StateStore:
         normalized_as_of_time = _to_storage_time(as_of_time)
         canonical_as_of_time = _from_storage_time(normalized_as_of_time)
         records = self._snapshot_content(canonical_as_of_time)
-        content_hash = _hash(records)
+        content_hash = canonical_hash(records)
         snapshot_id = _id("snapshot", company_id, canonical_as_of_time.isoformat(), content_hash)
-        created_at = _utcnow()
+        created_at = datetime.now(UTC)
         with Session(self.engine) as session, session.begin():
             existing = session.get(StateSnapshotRow, snapshot_id)
             if existing is None:
@@ -720,7 +604,7 @@ class StateStore:
                 SnapshotRecord(
                     record_type=row.record_type,
                     record_key=row.record_key,
-                    data=json.loads(_canonical_json(row.serialized_data)),
+                    data=json.loads(canonical_json(row.serialized_data)),
                 )
                 for row in rows
             )
@@ -745,7 +629,7 @@ class StateStore:
                 for column in columns
                 if (value := session.scalar(select(func.max(column)))) is not None
             ]
-        return max(candidates) if candidates else _utcnow()
+        return max(candidates) if candidates else datetime.now(UTC)
 
     def counts(self) -> dict[str, int]:
         models = {

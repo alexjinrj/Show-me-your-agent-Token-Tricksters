@@ -3,9 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from domain.models import DataSnapshot
 from domain.operation_model import OperationModel
 from domain.simulation.process_runtime import load_runtime_process_catalog
+from domain.snapshot_models import DataSnapshot
 from ingest.csv_ingestion import SOURCE_TYPES
 
 

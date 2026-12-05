@@ -9,8 +9,9 @@ from typing import Any, Literal, cast
 import yaml
 from pydantic import Field, ValidationError, model_validator
 
-from domain.models import CanonicalModel, ProcessId, StateRecord
+from domain.model_types import CanonicalModel, ProcessId
 from domain.processes import ProcessDefinition
+from domain.state_models import StateRecord
 
 AttributeType = Literal["string", "decimal", "integer", "boolean", "datetime", "json"]
 

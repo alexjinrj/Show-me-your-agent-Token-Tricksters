@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 import yaml
 
-from domain.process_config import (
+from domain.process_loader import (
     ProcessConfigurationError,
     hash_process_catalog,
     hash_process_definition,

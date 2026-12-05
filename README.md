@@ -1,146 +1,133 @@
 # HomeNest Business Coordinator
 
-An auditable SME Business Coordinator built around **immutable snapshot isolation**, **declarative YAML workflow + SimPy simulation parity**, and a **refactored 4-pillar LangGraph AI Agent** (`State & Memory`, `Tools`, `Skills`, `Guardrails`).
+A demo "operations cockpit" for a small business. You load the company's data (orders,
+purchases, stock, customers, suppliers, staff, opening balances), and the app lets you:
 
----
+1. **See it** — KPI dashboard and editable tables.
+2. **See where work is stuck** — every order is placed on a step of its business process
+   (order-to-cash, procure-to-pay), so you can see queues and bottlenecks per step.
+3. **Try changes safely** — run "what if we add one warehouse worker?" simulations on a copy of
+   the data and compare against a baseline.
+4. **Ask questions** — an AI assistant answers using the same numbers, through four tools.
 
-## Core Design Principles & Invariants
-
-1. **Read-Only Isolation (`Actual State` vs `Simulated State`)**
-   - Authoritative business data lives in SQLite (`src/db/`, WAL mode + `busy_timeout=5000`). Every read by BI views, SimPy simulations, or Agent tools passes through a frozen, detached Pydantic `DataSnapshot` (`domain.snapshot_models.DataSnapshot`).
-   - Agent tools (`ALLOWED_AGENT_ACCESS = {"read", "simulate", "propose"}`) and `SimulationService` runs never receive a writable business-state session.
-   - Table edits, CSV replacements, and dataset resets via `/api/v1/data/*` mutate `StateStore` and call `DemoContext.refresh_base_snapshot()`. The process-wide `AgentRuntime` is **stateless** and binds each request's live `snapshot_id` dynamically at invocation time—zero runtime reconstruction or connection pool leaks.
-2. **Enforced Layer Boundaries (AST-Verified)**
-   - `src/domain/` imports zero outer packages (`ingest`, `db`, `agent`, `api`, `cli`).
-   - Core Agent framework modules under `src/agent/` (excluding `src/agent/tools/reference/`) import zero business packages (`domain`, `ingest`, `db`, `api`, `cli`).
-   - `src/api/context.py` and `src/api/views/*` import **zero** `agent.*` modules.
-   - Enforced in CI by [`tests/unit/test_architecture_boundaries.py`](tests/unit/test_architecture_boundaries.py).
-3. **Agent Four Core Pillars (`src/agent/`)**
-   - **State & Memory** (`state.py`, `memory/store.py`): separates in-turn `AgentTurnState` from cross-turn `TurnRecord` + compact `EvidenceDigest` (<300 chars) recall within whole-turn token/character eviction (`max_turns=6`, `max_history_chars=24_000`).
-   - **Unified Tools & Executor** (`tools/contracts.py`, `registry.py`, `executor.py`, `tools/reference/`): typed `ToolSpec[InT]` contracts, dynamic `ToolExecutionContext`, parallel read-only execution (`ThreadPoolExecutor(max_workers=4)`), JSON/Pydantic argument self-correction (`INVALID_ARGUMENTS`), and **3 clean Reference Tools** (`inspect_snapshot`, `query_snapshot_records`, `run_what_if_simulation`).
-   - **Progressive-Disclosure Skills** (`skills/loader.py`, `coordinator/SKILL.md`, `scenario-simulation/SKILL.md`): base context loads `coordinator` + specialist index only; `activate_skill` dynamically loads the specialist playbook and unlocks its `tools` on the next round.
-   - **3-Stage Guardrails** (`guardrails/{input_guard,tool_guard,output_guard,observability}.py`): input injection/budget block, non-destructive untrusted tool boundary wrapping, **pre-generation** simulation evidence verification (prevents invalid SSE token streaming), and post-turn numerical grounding audit.
-
----
-
-## High-Level System Architecture
-
-```mermaid
-flowchart TD
-    Browser["Browser SPA (frontend/)<br/>01 Data & BI | 02 Process Model | 03 Scenario Lab | 04 AI Insights"]
-    API["FastAPI Gateway & Views (src/api/)<br/>routes/{data,simulation,agent}.py + views/"]
-    Root["Composition Root<br/>DemoContext (api/context.py) + build_runtime (api/runtime.py)"]
-    Agent["Stateless AgentRuntime (src/agent/)<br/>state.py | memory/ | tools/ | skills/ | guardrails/ | core/{graph,llm}.py"]
-    LLM["OpenAI-Compatible /chat/completions + /models<br/>OpenAIClient & FallbackLLMClient (SSE + stream_reset)"]
-    Sim["Isolated SimPy Engine<br/>SimulationService (db/) + SimulationEngine (domain/simulation/)"]
-    Domain["Pure Domain & YAML Schemas (src/domain/)<br/>DataSnapshot + OperationModel + 8 Object YAMLs + 2 Process YAMLs"]
-    DB["SQLite Persistence WAL (src/db/)<br/>StateStore + SQLRuntimeStore + Alembic (0001..0004, 0008)"]
-    Ingest["CSV Ingestion & Mapping (src/ingest/)<br/>8 canonical schemas + custom BI tables"]
-
-    Browser -->|JSON & SSE /api/assistant/stream| API
-    API --> Root
-    Root --> Agent
-    Root --> Sim
-    Root --> DB
-    Agent -->|Stream tokens, stream_reset & tool_calls| LLM
-    Agent -->|3 Reference Tools via ToolExecutor| DB
-    Agent -->|What-if counterfactuals| Sim
-    API --> Views["Pure Read-Only Views (api/views/)"]
-    Views --> Domain
-    Sim --> Domain
-    API --> Ingest
-    Ingest --> DB
-    DB --> Domain
-```
-
-> Complete module-by-module explanations, 3-stage guardrail flow, and concurrency mechanics live in [**`docs/ARCHITECTURE_AND_COMPONENTS.md`**](docs/ARCHITECTURE_AND_COMPONENTS.md). See [**`docs/README.md`**](docs/README.md) for the documentation index.
-
----
-
-## Application Entrypoints & Request Lifecycle
-
-1. **CLI Entrypoint** (`pyproject.toml` `[project.scripts]` → `app = "cli.main:main"` in `src/cli/main.py`):
-   - `uv run app serve` loads `.env` (`api.settings.load_dotenv_if_present()`), reads `Settings`, and runs `uvicorn.run("api.main:app", host, port)`.
-   - `uv run app seed` initializes SQLite schema (WAL on file DBs) and seeds a CSV dataset folder into `StateStore` + base `DataSnapshot`.
-   - `uv run app migrate` previews or applies Alembic migrations (`--apply`).
-2. **ASGI & Lifespan Bootstrap** (`src/api/main.py` → `src/api/app.py:create_app()`):
-   - Initializes `DemoContext.bootstrap(settings)` (`src/api/context.py`) and calls `build_runtime(context)` (`src/api/runtime.py`) **once** in lifespan, closing `app.state.runtime.close()` cleanly on shutdown.
-   - When `OPENAI_API_KEY` is set and `BC_VALIDATE_LLM_ON_STARTUP != "0"`, probes `/models` once on cold start without blocking startup.
-   - On every `/api/assistant`, `/api/assistant/stream`, and `/api/assistant/status` call, `src/api/routes/agent.py` reads the current `context.base_manifest()` and injects live `snapshot_id` + timestamps into the stateless `AgentRuntime`.
-
----
-
-## Workspace & API Surface Overview
-
-### Frontend Pages (`frontend/index.html` + `frontend/app.js`)
-
-| Tab | Page ID | Purpose | Key Backend APIs |
-| :--- | :--- | :--- | :--- |
-| **01 Data & BI** | `overview` | Executive KPIs, charts, 8 canonical table CRUD/CSV replace, custom BI CSV tables | `GET /api/overview`, `GET/POST/PUT/DELETE /api/v1/data/*`, `POST /api/v1/data/reset` |
-| **02 Process Model** | `operations` | OOP Object Hydration, node queue depth/drain math, shared resource pools & stock gate, object journey tracer | `GET /api/processes`, `GET /api/v1/operation-model`, `GET /api/overview` |
-| **03 Scenario Lab** | `simulation` | Standalone 1-click presets (`+1/+2 workers`, `Expedite Supplier -3d`), custom session fork/event builder, side-by-side comparison, step trace & Dr/Cr playback | `POST /api/sessions*`, `POST /api/sessions/{id}/run`, `POST /api/compare` |
-| **04 AI Insights** | `assistant` | Real-time SSE token streaming, `stream_reset` recovery, live tool-call progress strip, DOM-safe Markdown, clickable Evidence cards, LLM health probe | `POST /api/assistant/stream`, `POST /api/assistant`, `GET /api/assistant/runs/{id}`, `GET /api/assistant/status` |
-
----
-
-## Repository Directory Layout
+## How it fits together
 
 ```text
-├── src/
-│   ├── domain/       # Pure domain models, 8 object YAMLs, 2 process YAMLs, OperationModel, SimPy engine
-│   ├── ingest/       # CSV validation, column/activity mapping, AdventureWorks mapping config
-│   ├── db/           # SQLite WAL engine, StateStore, TableManager, SimulationService, SQLRuntimeStore, Alembic
-│   ├── agent/        # Stateless runtime, state.py, memory/, core/{graph,llm}.py, guardrails/, skills/, tools/
-│   ├── api/          # FastAPI app (`main.py`, `app.py`, `context.py`, `runtime.py`), `routes/`, `views/`
-│   └── cli/          # Operational CLI (`app serve`, `seed`, `migrate`)
-├── frontend/         # Zero-build 4-page SPA (`index.html`, `app.js`, `styles.css`)
-├── datasets/         # Built-in datasets (`adventureworks_demo/`, `synthetic_sme/`, `northwind_mini/`) & `generators/`
-├── tests/            # `unit/`, `integration/`, `simulation/`, `api/`, `e2e/`, `frontend/`
-├── docs/             # Architecture reference (`ARCHITECTURE_AND_COMPONENTS.md`) & active docs
-└── .local/           # Git-ignored SQLite database (`.local/state.db`) & runtime artifacts
+ CSV files ──► ingest/ (validate) ──► db/ (SQLite) ──► frozen DataSnapshot
+                                                            │
+             ┌──────────────────────┬───────────────────────┼─────────────────────────┐
+             ▼                      ▼                       ▼                         ▼
+   domain/snapshot_tables   domain/operation_model   domain/simulation/       agent/ (LLM + 4 tools)
+   domain/business_metrics  (orders on YAML steps)   (SimPy what-if runs)     reads the same tables,
+   (rows + KPIs)                                                              metrics and simulator
+             │                      │                       │                         │
+             └──────────────────────┴───────────┬───────────┴─────────────────────────┘
+                                                ▼
+                                api/ (FastAPI) ──► frontend/ (4 tabs)
 ```
 
----
+The one rule everything follows: **the database is the company's state; everyone else reads a
+snapshot of it.**
 
-## Quick Start
+- Only two things write the business tables: CSV import (`StateStore.import_csv`) and row edits
+  in the UI (`TableManager`). Each write publishes a new frozen `DataSnapshot`.
+- Pages, simulations and AI tools only ever get a `DataSnapshot` (AI tools get a
+  `load_snapshot(id)` function, not the store). They cannot change real data, and
+  `tests/unit/test_architecture_boundaries.py` fails if `agent/` imports the write side.
+- Simulations and the AI do write their *own* records (scenario sessions, run results, agent
+  runs, tool audit), in separate tables. They never touch the business tables.
 
-Requires Python 3.12 (`>=3.12,<3.13`), [uv](https://docs.astral.sh/uv/getting-started/installation/), and Node.js.
+## The four tabs
+
+| Tab | What you see | Backed by |
+| :--- | :--- | :--- |
+| 01 Data & BI | KPIs, charts, the 8 tables (edit rows, replace CSVs, add custom tables) | `api/views/dashboard.py`, `api/views/data_explorer.py`, `db/table_manager.py` |
+| 02 Process Model | Each process step with its queue, blocked orders, staff load, stock gates | `domain/operation_model.py` + `domain/process_definitions/*.yaml` |
+| 03 Scenario Lab | Baseline vs. changed scenario, step-by-step trace with accounting entries | `domain/simulation/`, `db/simulation_store.py` |
+| 04 AI Insights | Chat with streamed answers and clickable evidence | `agent/`, `api/routes/agent.py` |
+
+## Source layout
+
+```text
+src/
+├── domain/      Pure business logic, no database, no web, no LLM
+│   ├── snapshot_models.py      DataSnapshot (the frozen view everything reads)
+│   ├── snapshot_tables.py      snapshot → the 8 canonical tables (single source of rows)
+│   ├── business_metrics.py     KPI definitions (sales summary, stock risk, balances)
+│   ├── order_status.py         CSV order status → process step
+│   ├── process_definitions/    order_to_cash.yaml, procure_to_pay.yaml
+│   ├── operation_model.py      orders placed on process steps → queues and bottlenecks
+│   └── simulation/             SimPy engine that replays the YAML processes
+├── ingest/      CSV inspection and row validation
+├── db/          SQLite tables, StateStore (import + snapshots), TableManager (UI edits),
+│                SimulationService, SQLRuntimeStore (agent run history + tool audit)
+├── agent/       The AI assistant (see "The AI assistant" below)
+├── api/         FastAPI app: context.py (wiring), routes/, views/ (read-only page payloads)
+└── cli/         `app serve | seed | migrate`
+frontend/        Plain HTML/CSS/JS, no build step
+datasets/        Three demo datasets + generators
+```
+
+Layer rules (checked by `tests/unit/test_architecture_boundaries.py`): `domain/` imports nothing
+from the other packages; the agent framework imports no business code (only
+`agent/tools/reference/` does); `api/views/` and `api/context.py` never import `agent`.
+
+## The AI assistant
+
+One turn is a small loop, implemented as a LangGraph state machine in `agent/core/graph.py`:
+
+```text
+input_guard → prepare_context → call_model ⇄ execute_tools → guard_tool_outputs → … → finalize
+```
+
+- **Tools** (`agent/tools/reference/`):
+  - `inspect_snapshot`: headline KPIs and bottlenecks.
+  - `describe_tables`: the data catalog (`domain/data_catalog.py`). It covers the 8 imported
+    tables plus 4 views computed by the operation model (`process_orders`, `process_steps`,
+    `resource_pools`, `stock_positions`), with column meanings, value ranges and relations.
+  - `query_snapshot_records`: one structured query (`domain/dataset_query.py`) over one
+    dataset. It can filter, follow a relation (`expand`), group (optionally by day/week/month),
+    aggregate (count/sum/avg/min/max), sort and page. It is a JSON query, not SQL, so it can
+    only read the snapshot.
+  - `run_what_if_simulation`: baseline vs. changed simulation run.
+
+  All of these use the same rows and KPI definitions as the dashboard.
+- **Skills** (`agent/skills/*/SKILL.md`): the base prompt lists specialist skills; the model calls
+  `activate_skill("scenario-simulation")` to load that playbook and unlock the simulation tool.
+- **Guardrails** (`agent/guardrails/`): block prompt-injection input; mark tool data as untrusted;
+  check simulation evidence *before* the model can describe it; audit that numbers in the reply
+  appear in the evidence.
+- **Memory** (`agent/memory/`): each finished turn keeps a short digest of IDs and key numbers,
+  so a follow-up like "now add two workers" can reuse the previous simulation.
+
+## Run it
+
+Requires Python 3.12, [uv](https://docs.astral.sh/uv/), and Node.js (frontend tests only).
 
 ```bash
-uv python install 3.12
 uv sync --locked --all-groups
-cp .env.example .env          # Optional: add OPENAI_API_KEY for AI Insights
-uv run app serve
+cp .env.example .env        # optional: set OPENAI_API_KEY to enable the assistant
+uv run app serve            # http://127.0.0.1:8000
 ```
 
-Open <http://127.0.0.1:8000>. BI dashboards, Process Model, and Scenario Lab simulations all run offline without an LLM key.
-
-### Environment Variables (`.env.example`)
+Tabs 01–03 work without an LLM key.
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | unset / OpenAI / `gpt-4o-mini` | Primary OpenAI-compatible `/chat/completions` endpoint |
-| `OPENAI_FALLBACK_MODEL`, `OPENAI_FALLBACK_BASE_URL`, `OPENAI_FALLBACK_API_KEY` | unset | Optional automatic failover model/endpoint on `LLMError` |
-| `BC_VALIDATE_LLM_ON_STARTUP` | `1` | Probe `/models` during FastAPI lifespan startup (`0` skips probe) |
-| `BC_DB_PATH`, `BC_HOST`, `BC_HOST_PORT`, `BC_DEMO_DATA_DIR` | `.local/state.db`, `127.0.0.1`, `8000`, `datasets/adventureworks_demo` | Database, server bind, and initial dataset settings |
-| `BC_UPLOAD_TOKEN` | unset | Optional `X-Upload-Token` header guard for table mutations |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | unset / OpenAI / `gpt-4o-mini` | Any OpenAI-compatible chat endpoint |
+| `OPENAI_FALLBACK_MODEL`, `OPENAI_FALLBACK_BASE_URL`, `OPENAI_FALLBACK_API_KEY` | unset | Used automatically if the primary fails |
+| `BC_VALIDATE_LLM_ON_STARTUP` | `1` | Probe `/models` once at startup |
+| `BC_DB_PATH`, `BC_DEMO_DATA_DIR` | `.local/state.db`, `datasets/adventureworks_demo` | Database file and initial dataset |
+| `BC_UPLOAD_TOKEN` | unset | If set, table edits require an `X-Upload-Token` header |
 
----
-
-## Verification & Code Review Checklist
+## Checks
 
 ```bash
-uv run ruff check src tests datasets/generators        # Lint & style check
-uv run mypy src                                        # Strict static typing across all src/ modules
-uv run pytest -q                                       # Unit, integration, simulation, API & E2E tests
-node --check frontend/app.js                           # JS syntax check
-node --test tests/frontend/*.test.cjs                  # Frontend SSE streaming, stream_reset & XSS tests
+uv run ruff check src tests datasets/generators
+uv run mypy src
+uv run pytest -q
+node --test tests/frontend/*.test.cjs
 ```
 
-Key files for reviewers (Carbon):
-1. **AST Layer Boundaries**: [`tests/unit/test_architecture_boundaries.py`](tests/unit/test_architecture_boundaries.py)
-2. **State & Cross-Turn Memory**: [`src/agent/state.py`](src/agent/state.py), [`src/agent/memory/store.py`](src/agent/memory/store.py), [`src/db/runtime_store.py`](src/db/runtime_store.py)
-3. **Tools, Reference Pack & Progressive Skills**: [`src/agent/tools/contracts.py`](src/agent/tools/contracts.py), [`src/agent/tools/registry.py`](src/agent/tools/registry.py), [`src/agent/tools/executor.py`](src/agent/tools/executor.py), [`src/agent/tools/reference/`](src/agent/tools/reference/), [`src/agent/skills/loader.py`](src/agent/skills/loader.py)
-4. **3-Stage Guardrails & Pre-Generation Verification**: [`src/agent/guardrails/`](src/agent/guardrails/)
-5. **Stateless Concurrency, Disconnect Cancel & Streaming**: [`src/agent/runtime.py`](src/agent/runtime.py), [`src/agent/core/graph.py`](src/agent/core/graph.py), [`src/agent/core/llm.py`](src/agent/core/llm.py), [`src/api/routes/agent.py`](src/api/routes/agent.py)
-6. **Frontend SSE, `stream_reset` & Scenario Lab**: [`frontend/app.js`](frontend/app.js)
+More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (request flow, API list, agent
+internals) and [docs/DATA_IMPORT.md](docs/DATA_IMPORT.md) (CSV contract).

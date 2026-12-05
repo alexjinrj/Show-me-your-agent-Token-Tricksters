@@ -133,14 +133,3 @@ class BusinessObjectRow(LineageMixin, Base):
     priority: Mapped[int] = mapped_column(Integer)
     state_type: Mapped[str] = mapped_column(String(10), default="actual")
 
-
-class NodeStateMetricRow(Base):
-    __tablename__ = "node_state_metrics"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    process_id: Mapped[str] = mapped_column(String(80))
-    node_id: Mapped[str] = mapped_column(String(80))
-    measured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    object_count: Mapped[int] = mapped_column(Integer)
-    total_quantity: Mapped[Decimal] = mapped_column(Numeric(18, 4))
-    total_value: Mapped[Decimal] = mapped_column(Numeric(18, 4))
-    backlog_count: Mapped[int] = mapped_column(Integer)

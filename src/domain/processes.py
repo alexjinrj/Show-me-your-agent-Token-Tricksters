@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from domain.models import CanonicalModel, ProcessId, ResourceType
+from domain.model_types import CanonicalModel, ProcessId, ResourceType
 
 OperationalMetric = Literal[
     "object_count",

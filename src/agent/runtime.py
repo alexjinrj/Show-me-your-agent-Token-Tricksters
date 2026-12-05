@@ -12,12 +12,9 @@ from uuid import uuid4
 
 from agent.core.graph import (
     GraphDependencies,
+    bind_turn_io,
     build_agent_graph,
     extract_run_payload,
-    reset_cancel_event,
-    reset_event_sink,
-    set_cancel_event,
-    set_event_sink,
 )
 from agent.core.llm import LLMClient, LLMHealthStatus
 from agent.guardrails import RuntimeLimits
@@ -235,21 +232,18 @@ class AgentRuntime:
 
         # Step 2: Run LangGraph in a daemon worker thread with sink + cancel_event bound.
         def _worker() -> None:
-            sink_token = set_event_sink(event_queue.put)
-            cancel_token = set_cancel_event(cancel_event)
             try:
-                final_state = self.graph.invoke(
-                    initial_state,
-                    config={"recursion_limit": recursion_limit},
-                )
+                with bind_turn_io(event_queue.put, cancel_event):
+                    final_state = self.graph.invoke(
+                        initial_state,
+                        config={"recursion_limit": recursion_limit},
+                    )
                 if not cancel_event.is_set():
                     event_queue.put({"type": "done", "payload": extract_run_payload(final_state)})
             except Exception as exc:  # pragma: no cover - defensive fallback
                 if not cancel_event.is_set():
                     event_queue.put({"type": "error", "detail": str(exc)})
             finally:
-                reset_cancel_event(cancel_token)
-                reset_event_sink(sink_token)
                 event_queue.put(None)
                 self._release_turn_slot(conv_lock)
 

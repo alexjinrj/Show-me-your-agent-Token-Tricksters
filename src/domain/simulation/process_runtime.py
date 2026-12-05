@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from domain.models import ProcessId, ResourceType
+from domain.model_types import ProcessId, ResourceType
 from domain.process_loader import (
     hash_process_catalog,
     load_process_definitions,
@@ -61,17 +61,6 @@ class RuntimeProcessCatalog:
             path.append(current)
             current = self.next_node(process_id, current)
         return tuple(path)
-
-    def resource_for_node(self, node_id: str) -> ResourceType:
-        matches = [
-            node.resource
-            for definition in self.definitions.values()
-            for node in definition.nodes
-            if node.id == node_id and node.resource is not None
-        ]
-        if len(matches) != 1:
-            raise ValueError(f"node ID must identify one configured resource: {node_id}")
-        return matches[0]
 
 
 def load_runtime_process_catalog(

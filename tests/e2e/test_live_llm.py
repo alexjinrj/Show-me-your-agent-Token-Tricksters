@@ -37,19 +37,12 @@ def test_live_openai_acceptance() -> None:
 
     # Step 2: Run multi-domain tool chains in one conversation and check persistence/immutability.
     prompts = (
+        ("请查看当前经营快照，概括积压订单、逾期订单和补货风险。", {"inspect_snapshot"}),
+        ("按客户统计状态为 backlog 的销售订单数量，列出前 5 名。", {"query_snapshot_records"}),
+        ("哪些订单因为缺货被卡住了？按商品统计数量和金额。", {"query_snapshot_records"}),
         (
-            "请调用销售汇总和库存补货候选工具，给出当前风险并引用工具证据。",
-            {"get_actual_state_summary", "list_inventory_reorder_candidates"},
-        ),
-        (
-            "请调用库存策略比较工具，比较未来3天补货策略，种子42，说明结果是模拟而非实际采购。",
-            {"compare_inventory_replenishment_strategies"},
-        ),
-        (
-            "请调用 get_crm_summary、recommend_resolution 分析 CASE-SO74695，并调用 "
-            "draft_customer_reply 起草回复。引用统一快照证据，标明订单服务异常是派生而非真实投诉；"
-            "不要发送回复、创建审批、退款或发货。",
-            {"get_crm_summary", "recommend_resolution", "draft_customer_reply"},
+            "如果仓库多加 1 名工人，未来 30 天会怎样？随机种子 42，说明这是模拟结果。",
+            {"activate_skill", "run_what_if_simulation"},
         ),
     )
     for prompt, expected in prompts:
