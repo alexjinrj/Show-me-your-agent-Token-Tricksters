@@ -19,6 +19,18 @@ function harness(fetch) {
       removeAttribute(name) { delete this.attributes[name]; },
       addEventListener(event, callback) { this.listeners[event] = callback; },
       appendChild(child) { this.children.push(child); },
+      insertBefore(newNode, refNode) {
+        const idx = this.children.indexOf(refNode);
+        if (idx === -1) this.children.push(newNode);
+        else this.children.splice(idx, 0, newNode);
+      },
+      get innerHTML() { return this.textContent; },
+      set innerHTML(value) {
+        if (!value) {
+          this.children = [];
+          this._ownText = "";
+        }
+      },
       get textContent() {
         if (this.children.length === 0) return this._ownText;
         return this.children.map((c) => c.textContent ?? "").join("");
@@ -27,7 +39,19 @@ function harness(fetch) {
         this._ownText = String(value ?? "");
         this.children = [];
       },
-      classList: { toggle() {}, remove() {} },
+      classList: {
+        _classes: new Set(),
+        add(c) { this._classes.add(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (this._classes.has(c)) this._classes.delete(c);
+            else this._classes.add(c);
+          } else if (force) this._classes.add(c);
+          else this._classes.delete(c);
+        },
+        remove(c) { this._classes.delete(c); },
+        contains(c) { return this._classes.has(c); },
+      },
     };
   }
   const elements = new Map();
@@ -39,6 +63,8 @@ function harness(fetch) {
     fetch,
     console,
     URL,
+    TextDecoder,
+    TextEncoder,
     window: {
       location: { hash: "#assistant" },
       history: { replaceState() {} },
@@ -67,47 +93,80 @@ function collectByTag(root, tag) {
   return out;
 }
 
-test("assistant renders Markdown safely without HTML/XSS execution and preserves evidence links", async () => {
+test("assistant streams live tool calls and Markdown safely without HTML/XSS execution", async () => {
   const bodies = [];
+  const urls = [];
+  const encoder = new TextEncoder();
   const app = harness(async (url, options) => {
-    assert.equal(url, "/api/assistant");
+    urls.push(url);
     bodies.push(JSON.parse(options.body));
+    const replyText = [
+      "### Summary",
+      "",
+      "Total **12 orders**, with `2` blocked; <script>not executable</script>",
+      "",
+      "- See [Safe Docs](https://example.com/docs)",
+      "- Ignore [Bad Link](javascript:alert(1))",
+      "",
+      "| SKU | Gap |",
+      "| --- | --- |",
+      "| HP-ANC | 8 |",
+    ].join("\n");
+    const sseFrames = [
+      { type: "status", stage: "thinking", round: 1 },
+      { type: "tool_start", round: 1, call_id: "c1", tool_name: "get_actual_state_summary", arguments: { snapshot_id: "snap-1" } },
+      { type: "tool_result", round: 1, call_id: "c1", tool_name: "get_actual_state_summary", status: "ok", state_type: "actual" },
+      { type: "status", stage: "thinking", round: 2 },
+      { type: "token", round: 2, delta: "### Summary\n\nTotal **12 orders**" },
+      { type: "token", round: 2, delta: replyText.slice("### Summary\n\nTotal **12 orders**".length) },
+      {
+        type: "done",
+        payload: {
+          reply: replyText,
+          status: "completed",
+          snapshot_id: "snap-1234567890",
+          conversation_id: "conversation-1",
+          agent_run_id: "run-1",
+          evidence: [
+            {
+              tool_call_id: "evidence-abcdef12",
+              tool_name: "inspect_snapshot",
+              status: "ok",
+              state_type: "actual",
+              data: { summary: { sales_order_count: 12, backlog_count: 2 } },
+            },
+            {
+              tool_call_id: "evidence-order-1",
+              tool_name: "query_snapshot_records",
+              status: "ok",
+              state_type: "actual",
+              data: {
+                table: "sales_orders",
+                matched_count: 1,
+                returned_count: 1,
+                records: [{ object_number: "SO-2026-011" }],
+              },
+            },
+          ],
+        },
+      },
+    ];
+    let idx = 0;
     return {
       ok: true,
-      json: async () => ({
-        reply: [
-          "### Summary",
-          "",
-          "Total **12 orders**, with `2` blocked; <script>not executable</script>",
-          "",
-          "- See [Safe Docs](https://example.com/docs)",
-          "- Ignore [Bad Link](javascript:alert(1))",
-          "",
-          "| SKU | Gap |",
-          "| --- | --- |",
-          "| HP-ANC | 8 |",
-        ].join("\n"),
-        status: "completed",
-        snapshot_id: "snap-1234567890",
-        conversation_id: "conversation-1",
-        agent_run_id: "run-1",
-        evidence: [
-          {
-            tool_call_id: "evidence-abcdef12",
-            tool_name: "get_actual_state_summary",
-            status: "ok",
-            state_type: "actual",
-            data: { sales_order_count: 12, backlog_count: 2 },
-          },
-          {
-            tool_call_id: "evidence-order-1",
-            tool_name: "trace_business_object",
-            status: "ok",
-            state_type: "actual",
-            data: { order_number: "SO-2026-011", current_node_id: "allocate_inventory" },
-          },
-        ],
-      }),
+      headers: { get: () => "text/event-stream" },
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (idx >= sseFrames.length) return { done: true, value: undefined };
+              const chunk = `event: ${sseFrames[idx].type}\ndata: ${JSON.stringify(sseFrames[idx])}\n\n`;
+              idx += 1;
+              return { done: false, value: encoder.encode(chunk) };
+            },
+          };
+        },
+      },
     };
   });
 
@@ -116,11 +175,17 @@ test("assistant renders Markdown safely without HTML/XSS execution and preserves
     await app.send();
     assert.equal(app.get("button").disabled, false);
   }
+  assert.equal(urls[0], "/api/assistant/stream");
   assert.equal(bodies[0].conversation_id, null);
   assert.equal(bodies[1].conversation_id, "conversation-1");
 
-  const assistantMsg = app.get("chat-log").children[1];
+  const toolBox = app.get("chat-log").children[1];
+  assert.match(toolBox.textContent, /Called 1 tool/);
+  assert.match(toolBox.textContent, /Get Actual State Summary/);
+
+  const assistantMsg = app.get("chat-log").children[2];
   assert.equal(assistantMsg.dataset.status, "completed");
+  assert.equal(assistantMsg.classList.contains("streaming"), false);
   assert.equal(collectByTag(assistantMsg, "h3")[0].textContent, "Summary");
   assert.equal(collectByTag(assistantMsg, "strong")[0].textContent, "12 orders");
   assert.equal(collectByTag(assistantMsg, "code")[0].textContent, "2");
@@ -130,12 +195,69 @@ test("assistant renders Markdown safely without HTML/XSS execution and preserves
   assert.equal(links.length, 1);
   assert.equal(links[0].href, "https://example.com/docs");
 
-  const evidencePanel = app.get("chat-log").children[2];
+  const evidencePanel = app.get("chat-log").children[3];
   assert.match(evidencePanel.textContent, /Evidence · 2 references/);
   assert.match(evidencePanel.textContent, /Orders: 12 total, 2 in backlog/);
   assert.match(evidencePanel.textContent, /View Sales Orders →/);
   assert.match(evidencePanel.textContent, /Trace SO-2026-011 →/);
   assert.match(evidencePanel.textContent, /Raw audit JSON/);
+});
+
+test("stream_reset clears partial primary output before rendering fallback reply", async () => {
+  const encoder = new TextEncoder();
+  const frames = [
+    { type: "status", stage: "thinking", round: 1 },
+    { type: "token", round: 1, delta: "Half-baked primary..." },
+    { type: "stream_reset", reason: "fallback_retry", round: 1 },
+    { type: "token", round: 1, delta: "Clean fallback answer." },
+    {
+      type: "done",
+      payload: {
+        reply: "Clean fallback answer.",
+        status: "completed",
+        snapshot_id: "snap-fb",
+        conversation_id: "conv-fb",
+        agent_run_id: "run-fb",
+        evidence: [
+          {
+            tool_call_id: "sim-1",
+            tool_name: "run_what_if_simulation",
+            status: "ok",
+            state_type: "simulated",
+            data: {
+              verdict: "material_change",
+              comparison: { ending_backlog: { baseline: "10", alternative: "3" } },
+            },
+          },
+        ],
+      },
+    },
+  ];
+  let idx = 0;
+  const app = harness(async () => ({
+    ok: true,
+    headers: { get: () => "text/event-stream" },
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (idx >= frames.length) return { done: true, value: undefined };
+            const chunk = `event: ${frames[idx].type}\ndata: ${JSON.stringify(frames[idx])}\n\n`;
+            idx += 1;
+            return { done: false, value: encoder.encode(chunk) };
+          },
+        };
+      },
+    },
+  }));
+  app.get("chat-input").value = "Run fallback test";
+  await app.send();
+  const assistantMsg = app.get("chat-log").children[1];
+  assert.equal(assistantMsg.textContent, "Clean fallback answer.");
+  assert.ok(!assistantMsg.textContent.includes("Half-baked primary"));
+  const evidencePanel = app.get("chat-log").children[2];
+  assert.match(evidencePanel.textContent, /Backlog: 10 -> 3/);
+  assert.match(evidencePanel.textContent, /Open Scenario Lab →/);
 });
 
 test("assistant starter fills the composer without submitting a request", () => {

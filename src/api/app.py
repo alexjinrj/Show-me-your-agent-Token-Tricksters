@@ -51,7 +51,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     logger.warning("LLM connectivity check warning: %s", health)
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning("LLM cold-start health probe failed unexpectedly: %s", exc)
-        yield
+        try:
+            yield
+        finally:
+            app.state.runtime.close()
 
     # Step 2: Instantiate FastAPI with deterministic Decimal JSON serialization.
     app = FastAPI(

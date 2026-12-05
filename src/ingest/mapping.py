@@ -8,11 +8,33 @@ from typing import Any, Literal
 import yaml
 from pydantic import Field, model_validator
 
-from db.history_replay import ActivityInvocation
 from domain.models import CanonicalModel, EnterpriseState, ProcessId, StateRecord
 from domain.object_schema import ObjectSchemaRegistry
 
 TransformName = Literal["string", "decimal", "integer", "boolean", "datetime"]
+
+
+class ActivityInvocation(CanonicalModel):
+    """One source transaction mapped to an activity in the fixed process catalog."""
+
+    invocation_id: str = Field(min_length=1)
+    process_id: ProcessId
+    activity_id: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    occurred_at: datetime
+    source_sequence: int = Field(default=0, ge=0)
+    source_record_id: str = Field(min_length=1)
+    bindings: dict[str, str]
+    execution_inputs: dict[str, Any] = Field(default_factory=dict)
+    semantic_status: Literal["confirmed", "dummy"] = "confirmed"
+    mapping_version: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_invocation(self) -> ActivityInvocation:
+        if self.occurred_at.tzinfo is None or self.occurred_at.utcoffset() is None:
+            raise ValueError("occurred_at must include a timezone offset")
+        if "subject" not in self.bindings:
+            raise ValueError("activity invocation requires a subject binding")
+        return self
 
 
 class FieldMapping(CanonicalModel):

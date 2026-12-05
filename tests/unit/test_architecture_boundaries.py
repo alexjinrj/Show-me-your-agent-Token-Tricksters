@@ -5,23 +5,6 @@ from pathlib import Path
 
 SOURCE_ROOT = Path(__file__).parents[2] / "src"
 
-CORE_AGENT_MODULES = (
-    "__init__.py",
-    "runtime.py",
-    "core/__init__.py",
-    "core/graph.py",
-    "core/llm.py",
-    "governance/__init__.py",
-    "governance/evaluation.py",
-    "governance/observability.py",
-    "governance/policies.py",
-    "governance/prompt_security.py",
-    "tools/__init__.py",
-    "tools/contracts.py",
-    "tools/executor.py",
-    "tools/registry.py",
-)
-
 
 def _imports_from_file(path: Path) -> set[str]:
     roots: set[str] = set()
@@ -46,18 +29,25 @@ def test_domain_does_not_depend_on_outer_layers() -> None:
     assert imported_roots("domain").isdisjoint(forbidden)
 
 
-def test_core_agent_runtime_reaches_business_capabilities_through_tools() -> None:
+def test_core_agent_framework_reaches_business_capabilities_only_through_reference_tools() -> None:
     forbidden = {"domain", "ingest", "db", "api", "cli"}
+    ref_dir = (SOURCE_ROOT / "agent" / "tools" / "reference").resolve()
     core_roots: set[str] = set()
-    for module in CORE_AGENT_MODULES:
-        core_roots.update(_imports_from_file(SOURCE_ROOT / "agent" / module))
-    for skill_py in (SOURCE_ROOT / "agent" / "skills").glob("*.py"):
-        core_roots.update(_imports_from_file(skill_py))
+    for path in (SOURCE_ROOT / "agent").rglob("*.py"):
+        if ref_dir in path.resolve().parents:
+            continue
+        core_roots.update(_imports_from_file(path))
     assert core_roots.isdisjoint(forbidden)
 
 
-def test_agent_tools_do_not_define_standalone_sqlalchemy_tables() -> None:
-    for path in (SOURCE_ROOT / "agent" / "tools").rglob("*.py"):
+def test_api_context_and_views_do_not_import_agent() -> None:
+    targets = [SOURCE_ROOT / "api" / "context.py", *(SOURCE_ROOT / "api" / "views").rglob("*.py")]
+    for path in targets:
+        assert "agent" not in _imports_from_file(path), f"{path} must not import agent"
+
+
+def test_agent_modules_do_not_define_standalone_sqlalchemy_tables() -> None:
+    for path in (SOURCE_ROOT / "agent").rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):

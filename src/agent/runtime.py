@@ -1,65 +1,69 @@
-"""Bounded Agent runtime orchestrating skills, tools, guardrails, and LangGraph turns."""
+"""Stateless singleton AgentRuntime with conversation-level locks and stream cancellation."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
-from threading import Lock
+from queue import Queue
+from threading import BoundedSemaphore, Event, Lock, Thread
+from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
 from agent.core.graph import (
-    AgentGraphState,
     GraphDependencies,
-    RuntimeStore,
     build_agent_graph,
     extract_run_payload,
+    reset_cancel_event,
+    reset_event_sink,
+    set_cancel_event,
+    set_event_sink,
 )
 from agent.core.llm import LLMClient, LLMHealthStatus
-from agent.governance.policies import RuntimeLimits
+from agent.guardrails import RuntimeLimits
+from agent.memory import ConversationMemoryStore
 from agent.skills import build_system_prompt
+from agent.state import AgentTurnState
 from agent.tools.executor import ToolExecutor
 
 SYSTEM_RULES = build_system_prompt()
 
 
 class AgentRuntime:
-    """Thin facade compiling and invoking the bounded LangGraph StateGraph."""
+    """Stateless process-wide facade orchestrating bounded LangGraph Agent turns."""
 
     def __init__(
         self,
         executor: ToolExecutor,
-        store: RuntimeStore,
-        snapshot_id: str,
+        store: ConversationMemoryStore,
         llm_client: LLMClient | None,
         *,
-        snapshot_as_of_time: str | None = None,
-        snapshot_created_at: str | None = None,
         max_rounds: int = 8,
         max_tool_calls: int = 16,
+        max_concurrent_turns: int = 4,
     ) -> None:
         self.executor = executor
         self.store = store
-        self.snapshot_id = snapshot_id
-        self.snapshot_as_of_time = snapshot_as_of_time
-        self.snapshot_created_at = snapshot_created_at
         self._llm_client: LLMClient | None = llm_client
         self._llm_health: dict[str, Any] | None = None
         self.max_rounds = max_rounds
         self.max_tool_calls = max_tool_calls
-        self._lock = Lock()
+
+        # Per-conversation non-blocking locks + global bounded concurrency semaphore.
+        self._registry_lock = Lock()
+        self._conv_locks: dict[str, Lock] = {}
+        self._semaphore = BoundedSemaphore(max(1, max_concurrent_turns))
+
         self.graph = build_agent_graph(
             GraphDependencies(
                 executor=executor,
-                store=store,
-                snapshot_id=snapshot_id,
+                memory=store,
                 get_llm_client=lambda: self.llm_client,
                 get_limits=lambda: RuntimeLimits(
                     max_rounds=self.max_rounds,
                     max_tool_calls=self.max_tool_calls,
                 ),
                 system_prompt=SYSTEM_RULES,
-                snapshot_as_of_time=snapshot_as_of_time,
-                snapshot_created_at=snapshot_created_at,
             )
         )
 
@@ -72,6 +76,13 @@ class AgentRuntime:
         # Invalidate cached connectivity status whenever the LLM client instance changes.
         self._llm_client = value
         self._llm_health = None
+
+    def close(self) -> None:
+        """Release underlying HTTP pools held by LLM clients on shutdown."""
+
+        closer = getattr(self._llm_client, "close", None)
+        if callable(closer):
+            closer()
 
     def check_llm_health(self, *, force: bool = False) -> dict[str, Any]:
         """Validate LLM connectivity on startup or manual probe and cache the latest status."""
@@ -111,35 +122,148 @@ class AgentRuntime:
 
         return str(self.graph.get_graph().draw_mermaid())
 
+    def _acquire_turn_slot(self, conversation_id: str) -> Lock:
+        """Acquire global capacity semaphore and non-blocking per-conversation mutex."""
+
+        if not self._semaphore.acquire(blocking=False):
+            raise ValueError("Runtime concurrency capacity reached; retry shortly")
+        with self._registry_lock:
+            conv_lock = self._conv_locks.setdefault(conversation_id, Lock())
+        if not conv_lock.acquire(blocking=False):
+            self._semaphore.release()
+            raise ValueError("Conversation turn already in progress; retry after it finishes")
+        return conv_lock
+
+    def _release_turn_slot(self, conv_lock: Lock) -> None:
+        conv_lock.release()
+        self._semaphore.release()
+
+    def _initial_state(
+        self,
+        message: str,
+        *,
+        snapshot_id: str,
+        snapshot_as_of_time: str | None = None,
+        snapshot_created_at: str | None = None,
+        conversation_id: str | None = None,
+        session_id: str | None = None,
+        simulation_run_id: str | None = None,
+    ) -> tuple[AgentTurnState, int]:
+        """Build per-turn AgentTurnState injecting live snapshot metadata cleanly."""
+
+        resolved_conv = conversation_id or str(uuid4())
+        initial_state: AgentTurnState = {
+            "agent_run_id": str(uuid4()),
+            "conversation_id": resolved_conv,
+            "snapshot_id": snapshot_id,
+            "snapshot_as_of_time": snapshot_as_of_time,
+            "snapshot_created_at": snapshot_created_at,
+            "user_message": message,
+            "session_id": session_id,
+            "run_id": simulation_run_id,
+            "status": "running",
+            "reply": "",
+            "active_skills": [],
+            "started_monotonic": perf_counter(),
+            "events": [],
+            "evidence": [],
+            "evidence_digests": [],
+            "model_usage": [],
+            "security_events": [],
+        }
+        recursion_limit = max(32, self.max_rounds * 4 + 12)
+        return initial_state, recursion_limit
+
     def run(
         self,
         message: str,
+        *,
+        snapshot_id: str,
+        snapshot_as_of_time: str | None = None,
+        snapshot_created_at: str | None = None,
         conversation_id: str | None = None,
         session_id: str | None = None,
         simulation_run_id: str | None = None,
     ) -> dict[str, Any]:
-        if not self._lock.acquire(blocking=False):
-            raise ValueError("Runtime is busy; retry after the current turn finishes")
+        """Execute one synchronous bounded turn using live request-time snapshot context."""
+
+        initial_state, recursion_limit = self._initial_state(
+            message,
+            snapshot_id=snapshot_id,
+            snapshot_as_of_time=snapshot_as_of_time,
+            snapshot_created_at=snapshot_created_at,
+            conversation_id=conversation_id,
+            session_id=session_id,
+            simulation_run_id=simulation_run_id,
+        )
+        conv_lock = self._acquire_turn_slot(initial_state["conversation_id"])
         try:
-            initial_state: AgentGraphState = {
-                "agent_run_id": str(uuid4()),
-                "conversation_id": conversation_id or str(uuid4()),
-                "snapshot_id": self.snapshot_id,
-                "message": message,
-                "session_id": session_id,
-                "run_id": simulation_run_id,
-                "status": "running",
-                "reply": "",
-                "events": [],
-                "evidence": [],
-                "model_usage": [],
-                "security_events": [],
-            }
-            recursion_limit = max(32, self.max_rounds * 4 + 12)
             final_state = self.graph.invoke(
                 initial_state,
                 config={"recursion_limit": recursion_limit},
             )
             return extract_run_payload(final_state)
         finally:
-            self._lock.release()
+            self._release_turn_slot(conv_lock)
+
+    def stream(
+        self,
+        message: str,
+        *,
+        snapshot_id: str,
+        snapshot_as_of_time: str | None = None,
+        snapshot_created_at: str | None = None,
+        conversation_id: str | None = None,
+        session_id: str | None = None,
+        simulation_run_id: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream live events for one turn and abort cleanly if the client disconnects."""
+
+        # Step 1: Build live turn state and acquire per-conversation & global locks upfront.
+        initial_state, recursion_limit = self._initial_state(
+            message,
+            snapshot_id=snapshot_id,
+            snapshot_as_of_time=snapshot_as_of_time,
+            snapshot_created_at=snapshot_created_at,
+            conversation_id=conversation_id,
+            session_id=session_id,
+            simulation_run_id=simulation_run_id,
+        )
+        conv_lock = self._acquire_turn_slot(initial_state["conversation_id"])
+        event_queue: Queue[dict[str, Any] | None] = Queue()
+        cancel_event = Event()
+
+        # Step 2: Run LangGraph in a daemon worker thread with sink + cancel_event bound.
+        def _worker() -> None:
+            sink_token = set_event_sink(event_queue.put)
+            cancel_token = set_cancel_event(cancel_event)
+            try:
+                final_state = self.graph.invoke(
+                    initial_state,
+                    config={"recursion_limit": recursion_limit},
+                )
+                if not cancel_event.is_set():
+                    event_queue.put({"type": "done", "payload": extract_run_payload(final_state)})
+            except Exception as exc:  # pragma: no cover - defensive fallback
+                if not cancel_event.is_set():
+                    event_queue.put({"type": "error", "detail": str(exc)})
+            finally:
+                reset_cancel_event(cancel_token)
+                reset_event_sink(sink_token)
+                event_queue.put(None)
+                self._release_turn_slot(conv_lock)
+
+        Thread(target=_worker, name="agent-runtime-stream", daemon=True).start()
+
+        # Step 3: Yield queued events; set cancel_event immediately if caller drops connection.
+        def _iterate() -> Iterator[dict[str, Any]]:
+            try:
+                while True:
+                    item = event_queue.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                cancel_event.set()
+
+        return _iterate()

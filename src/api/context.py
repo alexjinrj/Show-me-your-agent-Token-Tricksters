@@ -6,7 +6,6 @@ from pathlib import Path
 
 from sqlalchemy import Engine
 
-from agent.tools.crm.service import CRMService
 from api.settings import Settings
 from db.database import create_schema, make_engine, sqlite_url
 from db.simulation_store import SimulationService
@@ -22,7 +21,7 @@ COMPANY_ID = "SG-SME-001"
 
 
 class DemoContext:
-    """Owns the SQLite StateStore engine and the immutable base DataSnapshot."""
+    """Owns the SQLite StateStore engine, SimulationService, and immutable base DataSnapshot."""
 
     def __init__(
         self,
@@ -30,18 +29,13 @@ class DemoContext:
         base_snapshot_id: str,
         process_catalog: RuntimeProcessCatalog,
         source_manifest: dict[str, object],
-        crm: CRMService,
     ) -> None:
-        from db.crm_proposals import CRMProposalStore
-
         self.engine = engine
         self.base_snapshot_id = base_snapshot_id
         self.actual_state = StateStore(engine, source_system="microsoft-adventureworks-demo")
         self.simulations = SimulationService(engine)
         self.process_catalog = process_catalog
         self.source_manifest = source_manifest
-        self.crm = crm
-        self.crm_proposals = CRMProposalStore(engine, crm)
 
     @classmethod
     def bootstrap(cls, settings: Settings) -> DemoContext:
@@ -55,7 +49,6 @@ class DemoContext:
             meta.snapshot_id,
             load_runtime_process_catalog(settings.config_dir),
             json.loads((root / "SOURCE_MANIFEST.json").read_text(encoding="utf-8")),
-            CRMService(store.load_snapshot(meta.snapshot_id)),
         )
 
     def base_snapshot(self) -> DataSnapshot:
@@ -69,16 +62,12 @@ class DemoContext:
     def refresh_base_snapshot(self, as_of: datetime | None = None) -> SnapshotMeta:
         """Publish newly imported or edited rows as a fresh immutable DataSnapshot."""
 
-        from db.crm_proposals import CRMProposalStore
-
         target_as_of = as_of or max(
             self.actual_state.latest_business_timestamp(),
             datetime.now(UTC),
         )
         meta = self.actual_state.create_snapshot(target_as_of, company_id=COMPANY_ID)
         self.base_snapshot_id = meta.snapshot_id
-        self.crm = CRMService(self.actual_state.load_snapshot(meta.snapshot_id))
-        self.crm_proposals = CRMProposalStore(self.engine, self.crm)
         return meta
 
     def enterprise_state(self) -> EnterpriseState:

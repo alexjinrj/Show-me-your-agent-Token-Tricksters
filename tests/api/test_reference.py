@@ -67,7 +67,7 @@ def test_overview_endpoint_returns_bi_charts_and_operations_summary(client: Test
     body = response.json()
     assert body["schema_version"] == "overview-summary-v1"
     assert body["headline"]["backlog_count"] == 100
-    assert body["headline"]["service_case_count"] == 100
+    assert body["headline"]["fulfilment_rate"] == "0.8"
     assert body["charts"]["order_status"]["total"] == 500
     assert body["charts"]["inventory_risk"]["total"] == 40
     assert body["charts"]["process_workload"]["order_to_cash"] == 500

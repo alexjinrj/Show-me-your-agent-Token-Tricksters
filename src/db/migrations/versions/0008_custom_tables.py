@@ -6,7 +6,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "0008_custom_tables"
-down_revision = "0007_workbench_items"
+down_revision = "0004_agent_runs"
 branch_labels = None
 depends_on = None
 

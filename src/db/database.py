@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from alembic import command
 from alembic.config import Config
@@ -15,11 +16,18 @@ MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 def make_engine(url: str = "sqlite+pysqlite:///:memory:") -> Engine:
     engine = create_engine(url, future=True)
     if engine.dialect.name == "sqlite":
-        event.listen(
-            engine,
-            "connect",
-            lambda connection, _: connection.execute("PRAGMA foreign_keys=ON"),
-        )
+        is_memory = ":memory:" in url
+
+        def _configure_sqlite(connection: Any, _: Any) -> None:
+            # Step 1: Always enforce relational foreign-key constraints.
+            connection.execute("PRAGMA foreign_keys=ON")
+            # Step 2: Enable WAL concurrency and busy timeout on file-backed SQLite DBs.
+            if not is_memory:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=NORMAL")
+                connection.execute("PRAGMA busy_timeout=5000")
+
+        event.listen(engine, "connect", _configure_sqlite)
     return engine
 
 

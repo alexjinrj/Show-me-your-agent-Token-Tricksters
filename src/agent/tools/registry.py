@@ -1,101 +1,57 @@
+"""Skill-aware ToolRegistry managing typed ToolSpec entries and OpenAI schemas."""
+
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
-from typing import Any, Literal
-from uuid import uuid4
+from collections.abc import Iterable, Sequence
+from typing import Any
 
-from pydantic import BaseModel
-
-from agent.tools.contracts import RuntimeToolResult
-
-ToolAccess = Literal["read", "simulate", "propose", "write"]
-ToolHandler = Callable[[dict[str, Any], str], RuntimeToolResult | BaseModel | dict[str, Any]]
-
-
-@dataclass(frozen=True)
-class RegisteredTool:
-    """One bounded business capability visible to an Agent runtime."""
-
-    name: str
-    description: str
-    input_schema: dict[str, Any]
-    handler: ToolHandler
-    access: ToolAccess = "read"
-    groups: tuple[str, ...] = ()
-    requires_review: bool = False
-    verifier: str | None = None
-
-    def public_definition(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "description": self.description,
-            "input_schema": self.input_schema,
-            "access": self.access,
-            "groups": list(self.groups),
-            "requires_review": self.requires_review,
-        }
+from agent.guardrails.input_guard import ALLOWED_AGENT_ACCESS
+from agent.tools.contracts import ToolSpec
 
 
 class ToolRegistry:
-    """Runtime-neutral catalog that is the only route from an Agent to tools."""
+    """Central registry filtering visible tools by active skills and exporting schemas."""
 
-    def __init__(self, tools: Iterable[RegisteredTool] = ()) -> None:
-        self._tools: dict[str, RegisteredTool] = {}
-        for tool in tools:
-            self.register(tool)
+    def __init__(self, specs: Iterable[ToolSpec[Any]] = ()) -> None:
+        self._specs: dict[str, ToolSpec[Any]] = {}
+        for spec in specs:
+            self.register(spec)
 
-    def register(self, tool: RegisteredTool) -> None:
-        if not tool.name or tool.name in self._tools:
-            raise ValueError(f"tool name must be non-empty and unique: {tool.name!r}")
-        self._tools[tool.name] = tool
+    def register(self, spec: ToolSpec[Any]) -> None:
+        if not spec.name or spec.name in self._specs:
+            raise ValueError(f"Tool name must be non-empty and unique: {spec.name!r}")
+        if spec.access not in ALLOWED_AGENT_ACCESS:
+            raise ValueError(f"Disallowed tool access mode: {spec.access!r}")
+        self._specs[spec.name] = spec
 
-    def get(self, name: str) -> RegisteredTool | None:
-        return self._tools.get(name)
+    def get(self, name: str) -> ToolSpec[Any] | None:
+        return self._specs.get(name)
 
-    def tools(self) -> tuple[RegisteredTool, ...]:
-        return tuple(self._tools.values())
+    def specs(self) -> tuple[ToolSpec[Any], ...]:
+        return tuple(self._specs.values())
 
-    def names(self, *, group: str | None = None) -> tuple[str, ...]:
+    def active_specs(self, active_skills: Sequence[str] | None = None) -> tuple[ToolSpec[Any], ...]:
+        """Return specs unlocked by core tags plus any currently activated skills."""
+
+        allowed_tags = {"core"}
+        if active_skills:
+            allowed_tags.update(skill for skill in active_skills if skill)
         return tuple(
-            name for name, tool in self._tools.items() if group is None or group in tool.groups
+            spec
+            for spec in self._specs.values()
+            if spec.access in ALLOWED_AGENT_ACCESS
+            and any(tag in allowed_tags for tag in spec.skill_tags)
         )
 
-    def catalog(self, *, group: str | None = None) -> list[dict[str, Any]]:
-        return [self._tools[name].public_definition() for name in self.names(group=group)]
+    def catalog(self, active_skills: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        """Serialize registered tool metadata (all tools if active_skills is None)."""
 
-    def schemas(self, names: Iterable[str] | None = None) -> dict[str, dict[str, Any]]:
-        selected = self.names() if names is None else tuple(names)
-        return {name: self._require(name).input_schema for name in selected}
+        selected = self.specs() if active_skills is None else self.active_specs(active_skills)
+        return [spec.public_definition() for spec in selected]
 
-    def description(self, name: str) -> str:
-        return self._require(name).description
+    def openai_tool_schemas(
+        self, active_skills: Sequence[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Export OpenAI Function Calling tool definitions for active skills."""
 
-    def call(
-        self,
-        name: str,
-        arguments: dict[str, Any],
-        *,
-        agent_case_id: str,
-    ) -> RuntimeToolResult:
-        tool = self._tools.get(name)
-        if tool is None:
-            return RuntimeToolResult(
-                tool_call_id=str(uuid4()),
-                tool_name=name or "unknown",
-                status="error",
-                error_code="TOOL_NOT_REGISTERED",
-                error_message="tool is not registered",
-            )
-        raw = tool.handler(arguments, agent_case_id)
-        if isinstance(raw, RuntimeToolResult):
-            return raw
-        if isinstance(raw, BaseModel):
-            raw = raw.model_dump(mode="json", exclude_none=True)
-        return RuntimeToolResult.model_validate(raw)
-
-    def _require(self, name: str) -> RegisteredTool:
-        try:
-            return self._tools[name]
-        except KeyError as exc:
-            raise ValueError(f"tool is not registered: {name}") from exc
+        return [spec.openai_schema() for spec in self.active_specs(active_skills)]

@@ -14,7 +14,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from api.app import get_context
 from api.context import DemoContext
-from api.runtime import build_runtime
 from api.views import BusinessDashboardService, build_data_tables, load_all_processes
 from db.table_manager import TableManager
 from domain.operation_model import OperationModel
@@ -61,16 +60,14 @@ def _authorize_table_write(request: Request, supplied: str | None) -> None:
     )
 
 
-def _refresh_runtime(
-    request: Request,
+def _refresh_snapshot(
     context: DemoContext,
     *,
     as_of: datetime | None = None,
 ) -> dict[str, Any]:
-    """Rebuild the immutable DataSnapshot and re-wire AgentRuntime after a write operation."""
+    """Publish a fresh immutable DataSnapshot without rebuilding the stateless AgentRuntime."""
 
     meta = context.refresh_base_snapshot(as_of=as_of)
-    request.app.state.runtime = build_runtime(context)
     return dict(meta.model_dump(mode="json"))
 
 
@@ -126,7 +123,7 @@ def get_overview(context: ContextDependency) -> dict[str, Any]:
     inventory_data = service.inventory()
     accounting_data = service.accounting()
     operations_data = service.operations()
-    overview_data = service.overview(context.crm.summary())
+    overview_data = service.overview()
 
     # Step 3: Return one consolidated payload so the frontend loads BI + Operations in 1 call.
     return {
@@ -289,8 +286,8 @@ def replace_table_csv(
     if not result.get("replaced"):
         return {"schema_version": "data-table-write-v1", "result": result, "snapshot": None}
 
-    # Step 4: Rebuild the immutable snapshot and AgentRuntime so reads see the updated table.
-    snapshot = _refresh_runtime(request, context)
+    # Step 4: Publish a fresh immutable snapshot; AgentRuntime reads it dynamically per turn.
+    snapshot = _refresh_snapshot(context)
     return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
 
 
@@ -311,8 +308,8 @@ def delete_or_clear_table(
         status = 404 if "not found" in str(exc).lower() else 409
         raise HTTPException(status_code=status, detail=str(exc)) from exc
 
-    # Canonical table clears affect the DataSnapshot and require re-wiring AgentRuntime.
-    snapshot = _refresh_runtime(request, context) if result.get("kind") == "canonical" else None
+    # Canonical table clears publish a fresh DataSnapshot without rebuilding AgentRuntime.
+    snapshot = _refresh_snapshot(context) if result.get("kind") == "canonical" else None
     return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
 
 
@@ -336,7 +333,7 @@ def create_table_row(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     snapshot = (
-        _refresh_runtime(request, context) if _is_canonical_table(context, table_id) else None
+        _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
     )
     return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
 
@@ -363,7 +360,7 @@ def update_table_row(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     snapshot = (
-        _refresh_runtime(request, context) if _is_canonical_table(context, table_id) else None
+        _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
     )
     return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
 
@@ -385,7 +382,7 @@ def delete_table_row(
         status = 404 if "not found" in str(exc).lower() else 409
         raise HTTPException(status_code=status, detail=str(exc)) from exc
     snapshot = (
-        _refresh_runtime(request, context) if _is_canonical_table(context, table_id) else None
+        _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
     )
     return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
 
@@ -409,8 +406,7 @@ def reset_demo_dataset(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     context.source_manifest = result["source_manifest"]
-    snapshot = _refresh_runtime(
-        request,
+    snapshot = _refresh_snapshot(
         context,
         as_of=context.actual_state.latest_business_timestamp(),
     )

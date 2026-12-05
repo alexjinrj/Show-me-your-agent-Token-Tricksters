@@ -1219,6 +1219,72 @@ function renderEvents() {
   });
 }
 
+function updateScenarioStepper() {
+  const stepper = document.getElementById("scenario-stepper");
+  if (!stepper) return;
+  const chips = {
+    baseline: stepper.querySelector('[data-step="baseline"]'),
+    events: stepper.querySelector('[data-step="events"]'),
+    compare: stepper.querySelector('[data-step="compare"]'),
+  };
+  const hasSession = Boolean(state.sessionId);
+  const hasAlternative = Boolean(state.baselineSessionId);
+  const hasCompare = Boolean(document.getElementById("comparison-table")?.querySelector("table"));
+
+  if (chips.baseline) {
+    chips.baseline.classList.toggle("done", hasSession);
+    chips.baseline.classList.toggle("active", !hasSession || (!hasAlternative && !state.lastRun));
+  }
+  if (chips.events) {
+    chips.events.classList.toggle("done", hasAlternative || state.events.length > 0);
+    chips.events.classList.toggle("active", hasSession && (hasAlternative || Boolean(state.lastRun)) && !hasCompare);
+  }
+  if (chips.compare) {
+    chips.compare.classList.toggle("done", hasCompare);
+    chips.compare.classList.toggle("active", hasAlternative && !hasCompare);
+  }
+}
+
+function resetScenarioLab() {
+  stopPlayback();
+  state.sessionId = null;
+  state.baselineSessionId = null;
+  state.baselineRunId = null;
+  state.lastRun = null;
+  state.events = [];
+  state.playback = { timer: null, index: 0, trace: [], hours: [] };
+  const eventForm = document.getElementById("event-form");
+  const runForm = document.getElementById("run-form");
+  if (eventForm) eventForm.hidden = true;
+  if (runForm) runForm.hidden = true;
+  const info = document.getElementById("session-info");
+  if (info) info.textContent = "No active session yet — click a 1-click template above or Create session.";
+  const setBaseline = document.getElementById("set-baseline");
+  const runCompare = document.getElementById("run-compare");
+  if (setBaseline) setBaseline.disabled = true;
+  if (runCompare) runCompare.disabled = true;
+  ["comparison-table", "run-metrics", "utilization", "audit-evidence", "trace-table", "accounting-table"].forEach((id) => {
+    const node = document.getElementById(id);
+    if (node) node.textContent = "";
+  });
+  const spotlight = document.getElementById("playback-spotlight");
+  if (spotlight) spotlight.textContent = "Run any simulation above to inspect step-by-step events, resource utilization, and accounting impacts.";
+  const clock = document.getElementById("clock");
+  if (clock) clock.textContent = "hour 0";
+  const scrub = document.getElementById("scrub");
+  if (scrub) {
+    scrub.max = "0";
+    scrub.value = "0";
+    scrub.disabled = true;
+  }
+  ["play", "pause", "step"].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = true;
+  });
+  renderEvents();
+  updateScenarioStepper();
+}
+
 async function createSession(event) {
   event.preventDefault();
   const name = document.getElementById("session-name").value;
@@ -1232,7 +1298,7 @@ async function createSession(event) {
   state.lastRun = null;
   state.events = session.scenario_events;
   document.getElementById("session-info").textContent =
-    `Session ${state.sessionId.slice(0, 8)}… ready`;
+    `Baseline session ${state.sessionId.slice(0, 8)}… ready — run it first or add baseline events.`;
   document.getElementById("event-form").hidden = false;
   document.getElementById("run-form").hidden = false;
   document.getElementById("set-baseline").disabled = true;
@@ -1243,6 +1309,7 @@ async function createSession(event) {
   document.getElementById("trace-table").textContent = "";
   document.getElementById("accounting-table").textContent = "";
   renderEvents();
+  updateScenarioStepper();
 }
 
 async function addEvent(event) {
@@ -1253,6 +1320,7 @@ async function addEvent(event) {
   });
   state.events = session.scenario_events;
   renderEvents();
+  updateScenarioStepper();
 }
 
 async function addPreset(preset) {
@@ -1262,6 +1330,7 @@ async function addPreset(preset) {
   });
   state.events = session.scenario_events;
   renderEvents();
+  updateScenarioStepper();
 }
 
 // ---- Run + metrics (Task 8) -------------------------------------------------
@@ -1273,7 +1342,7 @@ function renderMetrics(metrics) {
   for (const [key, value] of Object.entries(metrics)) {
     if (key === "resource_utilization") continue;
     const tr = el("tr");
-    tr.appendChild(el("td", null, key));
+    tr.appendChild(el("td", null, humanize(key)));
     tr.appendChild(el("td", "mono", String(value)));
     table.appendChild(tr);
   }
@@ -1294,6 +1363,7 @@ async function runSimulation(event) {
   renderAudit(result);
   document.getElementById("set-baseline").disabled = state.baselineSessionId !== null;
   document.getElementById("run-compare").disabled = state.baselineSessionId === null;
+  updateScenarioStepper();
 }
 
 // ---- Comparison panel (Task 8) ----------------------------------------------
@@ -1311,11 +1381,14 @@ async function pinBaseline() {
   renderEvents();
   document.getElementById("session-info").textContent =
     `Baseline ${state.baselineSessionId.slice(0, 8)}… pinned · ` +
-    `alternative ${state.sessionId.slice(0, 8)}… ready`;
+    `editing Alternative ${state.sessionId.slice(0, 8)}…`;
+  document.getElementById("event-form").hidden = false;
+  document.getElementById("run-form").hidden = false;
   document.getElementById("run-compare").disabled = false;
   document.getElementById("set-baseline").disabled = true;
   document.getElementById("comparison-table").textContent =
-    `Baseline pinned: session ${state.baselineSessionId.slice(0, 8)}…`;
+    `Baseline pinned (${state.baselineSessionId.slice(0, 8)}…). Add events on the left, then click "Compare with baseline".`;
+  updateScenarioStepper();
 }
 
 async function runComparison() {
@@ -1330,6 +1403,88 @@ async function runComparison() {
     body: JSON.stringify(body),
   });
   renderComparison(result.comparison);
+  updateScenarioStepper();
+}
+
+/**
+ * Execute a full 1-click baseline vs alternative comparison directly in Scenario Lab.
+ */
+async function quickComparePreset(presetKind) {
+  const horizon_days = Number(document.getElementById("horizon")?.value || 30);
+  const random_seed = Number(document.getElementById("seed")?.value || 42);
+
+  // Step 1: Create a clean Baseline session matching the current DataSnapshot.
+  const baseline = await api("/api/sessions", {
+    method: "POST",
+    body: JSON.stringify({ name: "Baseline (Current Capacity)" }),
+  });
+  state.baselineSessionId = baseline.simulation_session_id;
+  state.baselineRunId = null;
+
+  // Step 2: Fork an isolated Alternative session and inject the selected intervention.
+  const altLabels = {
+    warehouse_1: "Alternative (+1 Warehouse Worker)",
+    warehouse_2: "Alternative (+2 Warehouse Workers)",
+    supplier: "Alternative (Expedite Supplier -3d)",
+  };
+  const child = await api(`/api/sessions/${state.baselineSessionId}/fork`, {
+    method: "POST",
+    body: JSON.stringify({ name: altLabels[presetKind] || "Alternative scenario" }),
+  });
+  state.sessionId = child.simulation_session_id;
+
+  let updatedAlt;
+  if (presetKind === "warehouse_2") {
+    updatedAlt = await api(`/api/sessions/${state.sessionId}/events`, {
+      method: "POST",
+      body: JSON.stringify({
+        event_type: "resource_capacity_changed",
+        effective_day: "0",
+        resource_type: "warehouse_staff",
+        capacity_delta: 2,
+      }),
+    });
+  } else {
+    const presetName = presetKind === "supplier" ? "expedited_supplier_delivery" : "warehouse_capacity_increase";
+    updatedAlt = await api(`/api/sessions/${state.sessionId}/events/preset`, {
+      method: "POST",
+      body: JSON.stringify({ preset: presetName }),
+    });
+  }
+  state.events = updatedAlt.scenario_events || [];
+
+  // Step 3: Reveal custom forms & update state so user can tweak further if desired.
+  const eventForm = document.getElementById("event-form");
+  const runForm = document.getElementById("run-form");
+  if (eventForm) eventForm.hidden = false;
+  if (runForm) runForm.hidden = false;
+  document.getElementById("session-info").textContent =
+    `Quick Compare active · Baseline ${state.baselineSessionId.slice(0, 8)}… vs ${altLabels[presetKind] || "Alternative"} (${state.sessionId.slice(0, 8)}…)`;
+  document.getElementById("set-baseline").disabled = true;
+  document.getElementById("run-compare").disabled = false;
+  renderEvents();
+
+  // Step 4: Execute matched Baseline vs Alternative compare + full alternative trace run.
+  const [compareResult, altRun] = await Promise.all([
+    api("/api/compare", {
+      method: "POST",
+      body: JSON.stringify({
+        baseline: { session_id: state.baselineSessionId, horizon_days, random_seed },
+        alternative: { session_id: state.sessionId, horizon_days, random_seed },
+      }),
+    }),
+    api(`/api/sessions/${state.sessionId}/run`, {
+      method: "POST",
+      body: JSON.stringify({ horizon_days, random_seed }),
+    }),
+  ]);
+
+  state.lastRun = altRun;
+  renderComparison(compareResult.comparison);
+  renderMetrics(altRun.summary_metrics);
+  setupPlayback(altRun);
+  renderAudit(altRun);
+  updateScenarioStepper();
 }
 
 function renderComparison(comparison) {
@@ -1337,16 +1492,25 @@ function renderComparison(comparison) {
   container.innerHTML = "";
   const table = el("table");
   const head = el("tr");
-  ["metric", "baseline", "alternative", "difference"].forEach((h) =>
+  ["Metric", "Baseline", "Alternative", "Delta"].forEach((h) =>
     head.appendChild(el("th", null, h))
   );
   table.appendChild(head);
   for (const [key, row] of Object.entries(comparison)) {
     const tr = el("tr");
-    tr.appendChild(el("td", null, key));
+    tr.appendChild(el("td", null, humanize(key)));
     tr.appendChild(el("td", "mono", row.baseline));
     tr.appendChild(el("td", "mono", row.alternative));
-    tr.appendChild(el("td", "mono", row.difference));
+    const diffNum = Number(row.difference);
+    const diffClass = Number.isNaN(diffNum) || diffNum === 0
+      ? "mono delta-neutral"
+      : diffNum > 0
+        ? "mono delta-pos"
+        : "mono delta-neg";
+    const diffText = diffNum > 0 && !String(row.difference).startsWith("+")
+      ? `+${row.difference}`
+      : String(row.difference);
+    tr.appendChild(el("td", diffClass, diffText));
     table.appendChild(tr);
   }
   container.appendChild(table);
@@ -1395,6 +1559,17 @@ function applyPlaybackFrame(index) {
   document.getElementById("scrub").value = String(bounded);
   document.getElementById("clock").textContent =
     `hour ${event.simulated_hour} · seq ${event.sequence} · ${event.event_type}`;
+  const spotlight = document.getElementById("playback-spotlight");
+  if (spotlight) {
+    spotlight.innerHTML = "";
+    spotlight.classList.remove("muted");
+    spotlight.appendChild(el("span", "status-pill tone-info", `Seq #${event.sequence}`));
+    spotlight.appendChild(el("span", "mono", `Hour ${event.simulated_hour}`));
+    spotlight.appendChild(el("b", null, humanize(event.event_type)));
+    if (event.process_id) spotlight.appendChild(el("span", "muted", humanize(event.process_id)));
+    if (event.node_id) spotlight.appendChild(el("span", "mono status-pill tone-neutral", event.node_id));
+    if (event.object_id) spotlight.appendChild(el("span", "mono", `Object: ${event.object_id}`));
+  }
 }
 
 function stepPlayback() {
@@ -1574,7 +1749,7 @@ function renderOverview(payload) {
     ["Sales backlog", formatNumber(h.backlog_count), "attention"],
     ["Reorder candidates", formatNumber(h.reorder_candidate_count), "attention"],
     ["Cash balance", formatSgd(h.cash)],
-    ["Derived service cases", formatNumber(h.service_case_count), "attention"],
+    ["Fulfilment rate", formatPercent(h.fulfilment_rate)],
     ["Overdue orders", formatNumber(h.overdue_orders), "critical"],
   ]);
 
@@ -1903,32 +2078,34 @@ function summarizeEvidenceItem(item) {
     return facts;
   }
   const d = item.data || {};
+  const s = d.summary || {};
+  if (s.sales_order_count !== undefined) {
+    facts.push(`Orders: ${s.sales_order_count} total, ${s.backlog_count ?? 0} in backlog`);
+  }
+  if (s.low_stock_sku_count !== undefined) {
+    facts.push(`Low-stock SKUs: ${s.low_stock_sku_count}`);
+  }
   if (d.sales_order_count !== undefined) {
     facts.push(`Orders: ${d.sales_order_count} total, ${d.backlog_count ?? 0} in backlog`);
   }
-  if (Array.isArray(d.candidates)) {
-    facts.push(`Reorder candidates: ${d.candidate_count ?? d.candidates.length} SKUs`);
+  if (d.activated_skill) {
+    const unlocked = Array.isArray(d.unlocked_tools) && d.unlocked_tools.length
+      ? ` -> unlocked ${d.unlocked_tools.join(", ")}`
+      : "";
+    facts.push(`Activated skill: ${d.activated_skill}${unlocked}`);
   }
-  if (d.result?.complaintId) {
-    facts.push(`Case: ${d.result.complaintId}`);
-  }
-  if (d.crm_case?.orderId) {
-    facts.push(`Order ${d.crm_case.orderId} · SKU ${d.crm_case.inventory?.sku || "—"}`);
-  }
-  if (d.simulation_comparison?.metrics) {
-    const m = d.simulation_comparison.metrics;
-    if (m.ending_backlog) {
-      facts.push(`Backlog: ${m.ending_backlog.baseline} -> ${m.ending_backlog.alternative} (simulated)`);
-    }
-  }
-  if (d.recommendation?.recommended_strategy) {
-    facts.push(`Recommended strategy: ${humanize(d.recommendation.recommended_strategy)}`);
-  }
-  if (Array.isArray(d.sources) && d.sources.length) {
-    facts.push(`Public web sources: ${d.sources.length}`);
-  }
-  if (d.records && Array.isArray(d.records)) {
+  if (d.matched_count !== undefined && d.table) {
+    facts.push(`${humanize(d.table)}: ${d.matched_count} matched (${d.returned_count ?? d.groups?.length ?? 0} shown)`);
+  } else if (d.records && Array.isArray(d.records)) {
     facts.push(`Matched records: ${d.records.length}`);
+  }
+  if (d.verdict && d.comparison?.ending_backlog) {
+    facts.push(
+      `Backlog: ${d.comparison.ending_backlog.baseline} -> ${d.comparison.ending_backlog.alternative} (${humanize(d.verdict)})`
+    );
+  } else if (d.simulation_comparison?.metrics?.ending_backlog) {
+    const eb = d.simulation_comparison.metrics.ending_backlog;
+    facts.push(`Backlog: ${eb.baseline} -> ${eb.alternative} (simulated)`);
   }
   return facts;
 }
@@ -1938,43 +2115,23 @@ function evidenceTargetRefs(item) {
   const d = item.data || {};
   const tool = item.tool_name || "";
 
-  // Map tool family and payload identifiers to exact Data & BI table / Process Model deep links.
-  if (
-    tool.includes("sales")
-    || tool === "get_actual_state_summary"
-    || tool === "list_exceptions"
-    || tool === "analyze_order_spikes"
-  ) {
+  // Map tool family and payload identifiers to exact Data & BI table, Process Model, or Scenario Lab deep links.
+  if (tool === "inspect_snapshot") {
     refs.push({ label: "View Sales Orders →", kind: "table", tableId: "sales_orders", query: "" });
-  }
-  if (tool.includes("inventory") || tool === "get_inventory_availability") {
-    refs.push({
-      label: "View Inventory →",
-      kind: "table",
-      tableId: "inventory",
-      query: d.sku || d.crm_case?.inventory?.sku || "",
-    });
-  }
-  if (tool.includes("crm") || tool.includes("customer") || tool.includes("complaint") || tool === "recommend_resolution") {
-    const orderNum = d.crm_case?.orderId || d.result?.orderId || "";
-    refs.push({ label: "View Sales Orders →", kind: "table", tableId: "sales_orders", query: orderNum });
-    if (orderNum) {
-      refs.push({ label: `Trace ${orderNum} →`, kind: "process", objectNumber: orderNum, nodeId: "" });
-    }
-  }
-  if (tool === "trace_business_object" && d.order_number) {
-    refs.push({ label: `Table: ${d.order_number} →`, kind: "table", tableId: "sales_orders", query: d.order_number });
-    refs.push({ label: `Trace ${d.order_number} →`, kind: "process", objectNumber: d.order_number, nodeId: d.current_node_id || "" });
-  }
-  if (tool === "trace_process_bottleneck") {
     refs.push({ label: "Open Process Model →", kind: "process", objectNumber: "", nodeId: "" });
-    refs.push({ label: "View Resources →", kind: "table", tableId: "resources", query: "" });
   }
-  if (tool === "query_snapshot_records" && d.dataset) {
-    const dsMap = { orders: "sales_orders", purchase_orders: "purchase_orders", inventory: "inventory", items: "items", customers: "customers", suppliers: "suppliers", resources: "resources", balances: "opening_balances" };
-    if (dsMap[d.dataset]) {
-      refs.push({ label: `View ${humanize(dsMap[d.dataset])} →`, kind: "table", tableId: dsMap[d.dataset], query: "" });
+  if (tool === "query_snapshot_records") {
+    const tbl = d.table || d.dataset || "sales_orders";
+    refs.push({ label: `View ${humanize(tbl)} →`, kind: "table", tableId: tbl, query: "" });
+    const firstOrder = Array.isArray(d.records)
+      ? d.records.find((r) => r.object_number)?.object_number
+      : "";
+    if (firstOrder) {
+      refs.push({ label: `Trace ${firstOrder} →`, kind: "process", objectNumber: firstOrder, nodeId: "" });
     }
+  }
+  if (item.state_type === "simulated" || tool === "run_what_if_simulation") {
+    refs.push({ label: "Open Scenario Lab →", kind: "simulation" });
   }
   const seen = new Set();
   return refs.filter((r) => {
@@ -2045,6 +2202,7 @@ function renderEvidencePanel(reply) {
       btn.type = "button";
       btn.addEventListener("click", () => {
         if (ref.kind === "table") navigateToDataTable(ref.tableId, ref.query);
+        else if (ref.kind === "simulation") showFunctionPage("simulation");
         else navigateToProcessObject(ref.objectNumber, ref.nodeId);
       });
       linkRow.appendChild(btn);
@@ -2084,6 +2242,103 @@ function handleAssistantComposerKeydown(event) {
   document.getElementById("chat-form").requestSubmit?.();
 }
 
+/**
+ * Format tool arguments cleanly for live tool-call indicators (hiding internal UUID noise).
+ */
+function formatToolArgsBrief(args) {
+  if (!args || typeof args !== "object") return "";
+  const parts = [];
+  for (const [key, val] of Object.entries(args)) {
+    if (key === "snapshot_id" || val === null || val === undefined || val === "") continue;
+    const raw = typeof val === "object" ? JSON.stringify(val) : String(val);
+    const shortVal = raw.length > 36 ? `${raw.slice(0, 33)}…` : raw;
+    parts.push(`${key}=${shortVal}`);
+    if (parts.length >= 3) break;
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * Create a live collapsible tool-call strip inside the AI chat log while a turn streams.
+ */
+function createToolActivityBox() {
+  const details = el("details", "chat-tool-activity");
+  details.open = true;
+  const summary = el("summary", "tool-activity-summary", "Running tools…");
+  const list = el("div", "tool-activity-list");
+  details.appendChild(summary);
+  details.appendChild(list);
+  return { details, summary, list, items: new Map(), ordered: [] };
+}
+
+/**
+ * Insert or update one live tool execution pill as `tool_start` / `tool_result` SSE arrive.
+ */
+function upsertToolActivityItem(box, event) {
+  const key = event.call_id || `${event.tool_name}-${box.ordered.length}`;
+  let entry = box.items.get(key);
+  if (!entry) {
+    const row = el("div", "tool-activity-item running");
+    const badge = el("span", "tool-activity-state", "Running");
+    const nameEl = el("strong", null, humanize(event.tool_name || "tool"));
+    const argBrief = formatToolArgsBrief(event.arguments);
+    const argsEl = el("span", "mono muted tool-activity-args", argBrief);
+    row.appendChild(badge);
+    row.appendChild(nameEl);
+    if (argBrief) row.appendChild(argsEl);
+    box.list.appendChild(row);
+    entry = { row, badge, status: "running" };
+    box.items.set(key, entry);
+    box.ordered.push(entry);
+  }
+  if (event.type === "tool_result") {
+    const ok = event.status !== "error";
+    entry.status = ok ? "done" : "error";
+    entry.row.classList.toggle("running", false);
+    entry.row.classList.toggle("done", ok);
+    entry.row.classList.toggle("error", !ok);
+    entry.badge.textContent = ok ? "Done" : "Error";
+  }
+  const doneCount = box.ordered.filter((item) => item.status !== "running").length;
+  const runningCount = box.ordered.length - doneCount;
+  box.summary.textContent = runningCount > 0
+    ? `Running ${humanize(event.tool_name || "tool")} (${doneCount}/${box.ordered.length} done)…`
+    : `Called ${box.ordered.length} ${box.ordered.length === 1 ? "tool" : "tools"}`;
+}
+
+/**
+ * Parse a Server-Sent Events (SSE) ReadableStream from `/api/assistant/stream` and dispatch handlers.
+ */
+async function consumeAssistantSseStream(response, handlers) {
+  const reader = response.body.getReader();
+  const decoder = typeof TextDecoder === "function" ? new TextDecoder("utf-8") : null;
+  let buffer = "";
+
+  const dispatchFrame = (rawFrame) => {
+    const dataLines = rawFrame
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart());
+    if (!dataLines.length) return;
+    const payload = JSON.parse(dataLines.join("\n"));
+    handlers.onEvent?.(payload);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder ? decoder.decode(value, { stream: true }) : String(value || "");
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop() ?? "";
+    for (const frame of frames) {
+      if (frame.trim()) dispatchFrame(frame);
+    }
+  }
+  if (buffer.trim()) {
+    dispatchFrame(buffer);
+  }
+}
+
 async function sendChat(event) {
   event.preventDefault();
   const input = document.getElementById("chat-input");
@@ -2095,9 +2350,21 @@ async function sendChat(event) {
   const button = document.querySelector("#chat-form button");
   button.disabled = true;
   button.setAttribute?.("aria-label", "Coordinator is working");
+
+  const log = document.getElementById("chat-log");
+  const convBox = document.querySelector(".assistant-conversation");
+  let activityBox = null;
+  let liveMessage = null;
+  let streamedText = "";
+
   try {
-    const reply = await api("/api/assistant", {
+    // Step 1: Request SSE stream from /api/assistant/stream (fallback cleanly if non-SSE JSON).
+    const response = await fetch("/api/assistant/stream", {
       method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
       body: JSON.stringify({
         message,
         conversation_id: state.conversationId,
@@ -2105,13 +2372,102 @@ async function sendChat(event) {
         run_id: state.lastRun ? state.lastRun.simulation_run_id : null,
       }),
     });
-    const responseMessage = appendChat("assistant", reply.reply);
-    responseMessage.dataset.status = reply.status;
-    state.conversationId = reply.conversation_id;
-    const trace = renderEvidencePanel(reply);
-    document.getElementById("chat-log").appendChild(trace);
+    if (!response.ok) {
+      const detail = await response.text();
+      throw new Error(`${response.status}: ${detail}`);
+    }
+
+    const contentType = response.headers?.get?.("content-type") || "";
+    const canStream = Boolean(response.body && typeof response.body.getReader === "function")
+      && !contentType.includes("application/json");
+
+    if (!canStream) {
+      // Fallback for test mocks or non-streaming JSON responses.
+      const reply = await response.json();
+      const responseMessage = appendChat("assistant", reply.reply);
+      responseMessage.dataset.status = reply.status;
+      state.conversationId = reply.conversation_id;
+      if (Array.isArray(reply.evidence) && reply.evidence.length) {
+        log.appendChild(renderEvidencePanel(reply));
+      }
+      return;
+    }
+
+    // Step 2: Create the live assistant bubble immediately so thinking/tool progress is visible.
+    liveMessage = appendChat("assistant", "");
+    liveMessage.classList.add("streaming");
+    liveMessage.appendChild(el("p", "md-paragraph muted", "Thinking…"));
+
+    let finalPayload = null;
+    let streamError = null;
+
+    // Step 3: Process live SSE frames (status, tool_start, tool_result, token, done, error).
+    await consumeAssistantSseStream(response, {
+      onEvent(ev) {
+        if (ev.type === "status" && !streamedText && !activityBox) {
+          liveMessage.innerHTML = "";
+          liveMessage.appendChild(el("p", "md-paragraph muted", `Analysing (round ${ev.round || 1})…`));
+        } else if (ev.type === "tool_start" || ev.type === "tool_result") {
+          if (!activityBox) {
+            activityBox = createToolActivityBox();
+            log.insertBefore ? log.insertBefore(activityBox.details, liveMessage) : log.appendChild(activityBox.details);
+          }
+          upsertToolActivityItem(activityBox, ev);
+          // Reset pre-tool scratch text if the model switches to tool calls before final answer.
+          if (ev.type === "tool_start" && streamedText) {
+            streamedText = "";
+          }
+          convBox?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
+        } else if (ev.type === "stream_reset") {
+          // Primary LLM aborted after partial output; reset bubble before streaming fallback reply.
+          streamedText = "";
+          liveMessage.innerHTML = "";
+          liveMessage.dataset.rawText = "";
+          liveMessage.appendChild(el("p", "md-paragraph muted", "Switching to fallback model…"));
+          convBox?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
+        } else if (ev.type === "token" && ev.delta) {
+          streamedText += ev.delta;
+          liveMessage.innerHTML = "";
+          liveMessage.dataset.rawText = streamedText;
+          renderMarkdownInto(liveMessage, streamedText);
+          convBox?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
+        } else if (ev.type === "done") {
+          finalPayload = ev.payload;
+        } else if (ev.type === "error") {
+          streamError = ev.detail || "Streaming failed";
+        }
+      },
+    });
+
+    if (streamError) {
+      throw new Error(streamError);
+    }
+    if (!finalPayload) {
+      throw new Error("Stream ended without a final response payload");
+    }
+
+    // Step 4: Finalize bubble with persisted Markdown reply, collapse tool strip, and attach Evidence cards.
+    liveMessage.classList.remove("streaming");
+    liveMessage.innerHTML = "";
+    liveMessage.dataset.rawText = finalPayload.reply || "";
+    liveMessage.dataset.status = finalPayload.status;
+    renderMarkdownInto(liveMessage, finalPayload.reply || "");
+    if (activityBox) {
+      activityBox.details.open = false;
+    }
+    state.conversationId = finalPayload.conversation_id;
+    if (Array.isArray(finalPayload.evidence) && finalPayload.evidence.length) {
+      log.appendChild(renderEvidencePanel(finalPayload));
+    }
+    convBox?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
   } catch (error) {
-    appendChat("assistant", `Request failed: ${error.message}`);
+    if (liveMessage) {
+      liveMessage.classList.remove("streaming");
+      liveMessage.innerHTML = "";
+      liveMessage.textContent = `Request failed: ${error.message}`;
+    } else {
+      appendChat("assistant", `Request failed: ${error.message}`);
+    }
     throw error;
   } finally {
     state.chatBusy = false;
@@ -2161,20 +2517,26 @@ const FUNCTION_PAGES = {
     description: "Inspect uploaded tables, manage rows/schemas, and view business signals.",
   },
   operations: {
-    eyebrow: "YAML OPERATION MODEL & SIMULATION",
+    eyebrow: "YAML OPERATION MODEL",
     title: "Process Operation Model",
-    description: "Interactive Order-to-Cash & Procure-to-Pay model, live queues, and isolated simulation.",
+    description: "Interactive Order-to-Cash & Procure-to-Pay queues, shared pools, and object journeys.",
+  },
+  simulation: {
+    eyebrow: "ISOLATED WHAT-IF SANDBOX",
+    title: "Scenario Lab",
+    description: "Test staffing or supplier scenarios standalone, compare baselines, and replay execution traces.",
   },
   assistant: {
-    eyebrow: "GROUNDED ANALYSIS",
+    eyebrow: "GROUNDED STREAMING ANALYSIS",
     title: "AI Insights",
-    description: "Ask the Agent to drill into snapshots, run simulations, and propose recommendations.",
+    description: "Stream grounded answers, live tool calls, and clickable evidence references.",
   },
 };
 
 const OUTER_PAGE = {
   overview: "overview",
   operations: "operations",
+  simulation: "simulation",
   assistant: "assistant",
 };
 
@@ -2245,6 +2607,16 @@ function init() {
   document.getElementById("run-compare").addEventListener("click", () =>
     runAction("Comparing isolated sessions…", runComparison)
   );
+  document.getElementById("quick-compare-warehouse")?.addEventListener("click", () =>
+    runAction("Comparing +1 warehouse worker vs baseline…", () => quickComparePreset("warehouse_1"))
+  );
+  document.getElementById("quick-compare-warehouse-2")?.addEventListener("click", () =>
+    runAction("Comparing +2 warehouse workers vs baseline…", () => quickComparePreset("warehouse_2"))
+  );
+  document.getElementById("quick-compare-supplier")?.addEventListener("click", () =>
+    runAction("Comparing expedited supplier delivery vs baseline…", () => quickComparePreset("supplier"))
+  );
+  document.getElementById("reset-scenario-btn")?.addEventListener("click", resetScenarioLab);
   document.getElementById("play").addEventListener("click", playPlayback);
   document.getElementById("pause").addEventListener("click", stopPlayback);
   document.getElementById("step").addEventListener("click", stepPlayback);

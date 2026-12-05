@@ -5,16 +5,24 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from threading import Event
 from time import perf_counter
 from typing import Any, Literal, Protocol
 from urllib.parse import urlparse
 
 import httpx
 import openai
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.messages.tool import ToolCall
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
@@ -28,6 +36,10 @@ logger = logging.getLogger("business_coordinator.llm")
 
 class LLMError(RuntimeError):
     """Raised when an LLM request fails or returns an invalid response."""
+
+
+class StreamCancelledError(RuntimeError):
+    """Raised cleanly when an active stream is aborted by client disconnect."""
 
 
 class LLMClient(Protocol):
@@ -115,6 +127,60 @@ def _normalize_usage(ai_message: AIMessage) -> dict[str, Any]:
     if isinstance(usage_meta, dict):
         return {str(key): value for key, value in usage_meta.items() if value is not None}
     return {}
+
+
+def _extract_text_content(raw_content: Any) -> str:
+    """Extract plain text from string or structured content blocks."""
+
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for block in raw_content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+        return "".join(parts)
+    return ""
+
+
+def _format_ai_message(ai_message: BaseMessage) -> dict[str, Any]:
+    """Convert an AIMessage or accumulated AIMessageChunk into OpenAI-style dict."""
+
+    # Step 1: Validate message type (AIMessageChunk inherits from AIMessage).
+    if not isinstance(ai_message, AIMessage):
+        raise LLMError("Invalid assistant message from LLM")
+
+    # Step 2: Normalize parsed tool calls into OpenAI function-call schema.
+    formatted_calls: list[dict[str, Any]] = []
+    for call in ai_message.tool_calls:
+        formatted_calls.append(
+            {
+                "id": str(call.get("id") or ""),
+                "type": "function",
+                "function": {
+                    "name": str(call.get("name") or ""),
+                    "arguments": json.dumps(call.get("args") or {}, ensure_ascii=False),
+                },
+            }
+        )
+
+    # Step 3: Preserve text content (returning None for pure tool-call turns when blank).
+    raw_content = ai_message.content
+    text_content = _extract_text_content(raw_content)
+    content: Any = text_content if isinstance(raw_content, list) else raw_content
+    if formatted_calls and (content == "" or content is None):
+        content = None
+
+    result: dict[str, Any] = {
+        "role": "assistant",
+        "content": content,
+        "_usage": _normalize_usage(ai_message),
+    }
+    if formatted_calls:
+        result["tool_calls"] = formatted_calls
+    return result
 
 
 class OpenAIClient:
@@ -269,33 +335,61 @@ class OpenAIClient:
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LLMError("Invalid LLM API response") from exc
 
-        if not isinstance(ai_message, AIMessage):
+        return _format_ai_message(ai_message)
+
+    def close(self) -> None:
+        """Close underlying HTTP connection pool gracefully on application shutdown."""
+
+        self._http_client.close()
+
+    def stream_complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        on_token: Callable[[str], None] | None = None,
+        on_reset: Callable[[str], None] | None = None,
+        cancel_event: Event | None = None,
+    ) -> dict[str, Any]:
+        """Stream token deltas to `on_token`, honoring cancellation and assembling tool calls."""
+
+        _ = on_reset
+        # Step 1: Prepare bound LangChain runnable and convert message history.
+        runnable = self._chat_model.bind_tools(tools) if tools else self._chat_model
+        lc_messages = _to_langchain_messages(messages)
+        merged: AIMessageChunk | None = None
+
+        # Step 2: Consume SSE chunks from ChatOpenAI, checking cancellation on each chunk.
+        try:
+            for chunk in runnable.stream(lc_messages):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StreamCancelledError("LLM stream cancelled")
+                if isinstance(chunk, AIMessageChunk):
+                    merged = chunk if merged is None else merged + chunk
+                if on_token is not None:
+                    delta = _extract_text_content(chunk.content)
+                    if delta:
+                        on_token(delta)
+        except StreamCancelledError:
+            raise
+        except openai.APIStatusError as exc:
+            if 300 <= exc.status_code < 400:
+                raise LLMError("LLM redirects are not permitted") from None
+            raise LLMError(f"LLM API returned HTTP {exc.status_code}") from None
+        except (
+            openai.APIConnectionError,
+            openai.APITimeoutError,
+            httpx.HTTPError,
+            TimeoutError,
+            OSError,
+        ) as exc:
+            raise LLMError("LLM API unavailable or timed out") from exc
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LLMError("Invalid LLM API response") from exc
+
+        # Step 3: Normalize the accumulated message (including merged tool_call_chunks).
+        if merged is None:
             raise LLMError("Invalid assistant message from LLM")
-
-        formatted_calls: list[dict[str, Any]] = []
-        for call in ai_message.tool_calls:
-            formatted_calls.append(
-                {
-                    "id": str(call.get("id") or ""),
-                    "type": "function",
-                    "function": {
-                        "name": str(call.get("name") or ""),
-                        "arguments": json.dumps(call.get("args") or {}, ensure_ascii=False),
-                    },
-                }
-            )
-
-        content: Any = ai_message.content
-        if formatted_calls and content == "":
-            content = None
-        result: dict[str, Any] = {
-            "role": "assistant",
-            "content": content,
-            "_usage": _normalize_usage(ai_message),
-        }
-        if formatted_calls:
-            result["tool_calls"] = formatted_calls
-        return result
+        return _format_ai_message(merged)
 
 
 class FallbackLLMClient:
@@ -364,6 +458,65 @@ class FallbackLLMClient:
                 self.fallback.model,
             )
             result = self.fallback.complete(messages, tools)
+            usage = dict(result.get("_usage") or {})
+            usage["fallback_used"] = True
+            usage["served_by_model"] = self.fallback.model
+            usage["primary_error"] = str(primary_exc)
+            result["_usage"] = usage
+            return result
+
+    def close(self) -> None:
+        """Close both primary and fallback OpenAI HTTP clients cleanly."""
+
+        self.primary.close()
+        self.fallback.close()
+
+    def stream_complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        on_token: Callable[[str], None] | None = None,
+        on_reset: Callable[[str], None] | None = None,
+        cancel_event: Event | None = None,
+    ) -> dict[str, Any]:
+        """Stream on primary; emit `on_reset` before fallback if tokens already streamed."""
+
+        emitted_any = False
+
+        def _tracked_token(delta: str) -> None:
+            nonlocal emitted_any
+            if delta:
+                emitted_any = True
+                if on_token is not None:
+                    on_token(delta)
+
+        try:
+            return self.primary.stream_complete(
+                messages,
+                tools,
+                on_token=_tracked_token,
+                cancel_event=cancel_event,
+            )
+        except StreamCancelledError:
+            raise
+        except LLMError as primary_exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise StreamCancelledError("LLM stream cancelled") from primary_exc
+            logger.warning(
+                "Primary model %s failed (%s); switching to fallback model %s",
+                self.primary.model,
+                primary_exc,
+                self.fallback.model,
+            )
+            # Clear partial primary output on the UI side before re-streaming from fallback.
+            if emitted_any and on_reset is not None:
+                on_reset("fallback_retry")
+            result = self.fallback.stream_complete(
+                messages,
+                tools,
+                on_token=on_token,
+                cancel_event=cancel_event,
+            )
             usage = dict(result.get("_usage") or {})
             usage["fallback_used"] = True
             usage["served_by_model"] = self.fallback.model

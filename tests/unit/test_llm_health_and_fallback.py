@@ -12,6 +12,7 @@ from agent import (
     ToolRegistry,
     load_llm_client_from_env,
 )
+from agent.state import TurnRecord
 from agent.tools.executor import ToolExecutor
 
 
@@ -22,7 +23,7 @@ class _MemStore:
     def load(self, run_id: str) -> dict[str, Any] | None:
         return None
 
-    def history(self, conversation_id: str) -> list[dict[str, Any]]:
+    def recent_turns(self, conversation_id: str, *, limit: int = 6) -> list[TurnRecord]:
         return []
 
 
@@ -144,9 +145,7 @@ def test_fallback_llm_client_failover_and_runtime_health_cache() -> None:
         runtime = AgentRuntime(
             ToolExecutor(ToolRegistry(), lambda a, s: None),
             _MemStore(),
-            "snap-1",
             None,
-            snapshot_as_of_time="2026-12-04T00:00:00+00:00",
         )
         assert runtime.check_llm_health()["status"] == "disabled"
         runtime.llm_client = degraded

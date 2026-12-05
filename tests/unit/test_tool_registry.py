@@ -1,108 +1,72 @@
 from __future__ import annotations
 
-from typing import Any
-from uuid import uuid4
+import pytest
+from pydantic import BaseModel, ConfigDict
 
-from agent import RegisteredTool, RuntimeToolResult, ToolRegistry
-from agent.tools.catalog import (
-    EXCEPTION_TOOLS,
-    SCENARIO_TOOLS,
-    build_sales_tool_registry,
-    register_inventory_tools,
-)
-from agent.tools.inventory import (
-    InventoryAgentTools,
-)
-from agent.tools.sales import SalesAgentTools
+from agent.tools import ToolRegistry, ToolSpec
 
 
-def test_registry_catalog_groups_and_dispatch() -> None:
-    calls: list[tuple[dict[str, Any], str]] = []
+class _EchoInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    value: int
 
-    def handler(arguments: dict[str, Any], agent_case_id: str) -> RuntimeToolResult:
-        calls.append((arguments, agent_case_id))
-        return RuntimeToolResult(
-            tool_call_id=str(uuid4()),
-            tool_name="read_metric",
-            status="ok",
-            state_type="actual",
-            reference_id="snapshot-1",
-            data={"value": arguments["value"]},
-        )
 
-    registry = ToolRegistry(
-        [
-            RegisteredTool(
-                name="read_metric",
-                description="Read one metric.",
-                input_schema={
-                    "type": "object",
-                    "properties": {"value": {"type": "integer"}},
-                    "required": ["value"],
-                    "additionalProperties": False,
-                },
-                handler=handler,
-                groups=("analysis",),
-            )
-        ]
+class _SimInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workers: int
+
+
+def test_registry_filters_tools_by_active_skills() -> None:
+    core_spec = ToolSpec(
+        name="read_metric",
+        description="Read a metric.",
+        input_model=_EchoInput,
+        access="read",
+        handler=lambda inp, ctx: {"value": inp.value},
+        skill_tags=("core",),
     )
-
-    assert registry.names(group="analysis") == ("read_metric",)
-    assert registry.catalog()[0]["access"] == "read"
-    result = registry.call("read_metric", {"value": 7}, agent_case_id="case-1")
-    assert result.data == {"value": 7}
-    assert calls == [({"value": 7}, "case-1")]
-
-
-def test_registry_fails_closed_for_unknown_tools() -> None:
-    result = ToolRegistry().call("run_sql", {}, agent_case_id="case-1")
-    assert result.status == "error"
-    assert result.error_code == "TOOL_NOT_REGISTERED"
-
-
-def test_sales_registry_groups_and_access_are_consistent(service) -> None:
-    registry = build_sales_tool_registry(SalesAgentTools(service.engine))
-    assert "trace_process_bottleneck" in EXCEPTION_TOOLS
-    assert "trace_process_bottleneck" in SCENARIO_TOOLS
-    assert "analyze_sales_backlog_intervention" in SCENARIO_TOOLS
-    definitions = {item["name"]: item for item in registry.catalog()}
-    assert definitions["trace_process_bottleneck"]["access"] == "read"
-    assert definitions["analyze_sales_backlog_intervention"]["access"] == "simulate"
-
-def test_inventory_registry_groups_and_access_are_consistent(
-    service,
-) -> None:
-    registry = ToolRegistry()
-
-    register_inventory_tools(
-        registry,
-        InventoryAgentTools(
-            service.engine
-        ),
+    sim_spec = ToolSpec(
+        name="sim_workers",
+        description="Simulate workers.",
+        input_model=_SimInput,
+        access="simulate",
+        handler=lambda inp, ctx: {"workers": inp.workers},
+        skill_tags=("scenario-simulation",),
+        verifier="matched_simulation",
+        state_type="simulated",
     )
+    registry = ToolRegistry([core_spec, sim_spec])
 
-    assert registry.names(
-        group="inventory"
-    ) == (
-        "list_inventory_reorder_candidates",
-        "compare_inventory_replenishment_strategies",
+    # Default base turn only exposes core tools.
+    base_names = [s["function"]["name"] for s in registry.openai_tool_schemas([])]
+    assert base_names == ["read_metric"]
+
+    # After activating scenario-simulation, both tools become visible.
+    active_names = [
+        s["function"]["name"] for s in registry.openai_tool_schemas(["scenario-simulation"])
+    ]
+    assert active_names == ["read_metric", "sim_workers"]
+    assert registry.get("sim_workers") is sim_spec
+
+
+def test_registry_rejects_write_access_and_duplicate_names() -> None:
+    core_spec = ToolSpec(
+        name="read_metric",
+        description="Read a metric.",
+        input_model=_EchoInput,
+        access="read",
+        handler=lambda inp, ctx: {"value": inp.value},
     )
+    registry = ToolRegistry([core_spec])
+    with pytest.raises(ValueError):
+        registry.register(core_spec)
 
-    definitions = {
-        item["name"]: item
-        for item in registry.catalog()
-    }
-
-    assert (
-        definitions[
-            "list_inventory_reorder_candidates"
-        ]["access"]
-        == "read"
+    bad_spec = ToolSpec(
+        name="mutate_db",
+        description="Not allowed",
+        input_model=_EchoInput,
+        access="write",  # type: ignore[arg-type]
+        handler=lambda inp, ctx: {},
     )
-
-    assert (
-        definitions[
-            "compare_inventory_replenishment_strategies"
-        ]["access"]
-        == "simulate"
-    )
+    with pytest.raises(ValueError):
+        registry.register(bad_spec)

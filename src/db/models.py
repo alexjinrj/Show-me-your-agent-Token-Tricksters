@@ -14,25 +14,18 @@ from db.actual_rows import (
     SourceFileRow,
     SupplierRow,
 )
-from db.orm_base import (
-    Base,
-)
+from db.orm_base import Base
 from db.runtime_rows import (
     AccountingImpactRow,
     AgentRunRow,
-    CRMProposalRow,
     CustomTableRow,
     SimulationEventRow,
     SimulationResultRow,
     SimulationRunRow,
     SimulationSessionRow,
     ToolCallAuditRow,
-    WorkItemRow,
 )
-from db.snapshot_rows import (
-    SnapshotRecordRow,
-    StateSnapshotRow,
-)
+from db.snapshot_rows import SnapshotRecordRow, StateSnapshotRow
 
 __all__ = [
     "Base",
@@ -56,8 +49,6 @@ __all__ = [
     "SimulationResultRow",
     "AccountingImpactRow",
     "AgentRunRow",
-    "CRMProposalRow",
     "CustomTableRow",
     "ToolCallAuditRow",
-    "WorkItemRow",
 ]

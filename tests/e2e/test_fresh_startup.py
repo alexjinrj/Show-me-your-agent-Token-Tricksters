@@ -82,9 +82,9 @@ def test_fresh_startup_smoke_without_llm() -> None:
                             raise RuntimeError(f"Server failed to start:\n{log.read()}") from None
                         time.sleep(0.2)
 
-                # Step 4: Verify static SPA exposes only the 3 active pages (overview, ops, AI).
+                # Step 4: Verify static SPA exposes all 4 pages (overview, ops, sim, AI).
                 html = read("/").decode()
-                for page in ("overview", "operations", "assistant"):
+                for page in ("overview", "operations", "simulation", "assistant"):
                     assert f'data-page="{page}"' in html
                 assert 'data-page="crm"' not in html
                 read("/app.js")

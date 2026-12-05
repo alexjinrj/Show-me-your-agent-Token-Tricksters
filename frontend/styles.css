@@ -3415,3 +3415,215 @@ summary {
   margin-top: 0.55rem;
   font-size: 0.74rem;
 }
+
+
+/* ---- Streaming AI tool-activity & dedicated Scenario Lab (2026-12-05) ---- */
+
+.chat-tool-activity {
+  align-self: flex-start;
+  max-width: 82%;
+  margin: 0.25rem 0 0.35rem;
+  padding: 0.55rem 0.78rem;
+  border: 1px solid #cfe3df;
+  border-radius: 10px;
+  background: #f5fbf9;
+  font-size: 0.78rem;
+}
+
+.tool-activity-summary {
+  cursor: pointer;
+  font-weight: 650;
+  color: #14524d;
+  user-select: none;
+}
+
+.tool-activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+  margin-top: 0.45rem;
+}
+
+.tool-activity-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.28rem 0.45rem;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1px solid #dfece9;
+}
+
+.tool-activity-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.67rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.tool-activity-item.running .tool-activity-state {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.tool-activity-item.done .tool-activity-state {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.tool-activity-item.error .tool-activity-state {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.tool-activity-args {
+  font-size: 0.71rem;
+  overflow-wrap: anywhere;
+}
+
+.chat-message.assistant.streaming::after {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 14px;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: #0f766e;
+  animation: stream-blink 1s steps(2, start) infinite;
+}
+
+@keyframes stream-blink {
+  to { visibility: hidden; }
+}
+
+.scenario-quickstart {
+  margin-bottom: 1rem;
+}
+
+.quick-compare-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.7rem;
+  margin-top: 0.85rem;
+}
+
+.quick-scenario-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  padding: 0.78rem 0.92rem;
+  text-align: left;
+  border: 1px solid #b9dcd5;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #f2fbf8 0%, #ffffff 100%);
+  color: #0e4a47;
+  cursor: pointer;
+  box-shadow: none;
+  transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.quick-scenario-btn:hover {
+  border-color: #0f766e;
+  background: #e6f6f2;
+  transform: translateY(-1px);
+}
+
+.quick-scenario-btn b {
+  font-size: 0.84rem;
+}
+
+.quick-scenario-btn small {
+  font-size: 0.72rem;
+  font-weight: 450;
+  color: var(--muted);
+}
+
+.scenario-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.95rem;
+}
+
+.step-chip {
+  padding: 0.28rem 0.72rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: #f5f9f8;
+  color: var(--muted);
+  font-size: 0.73rem;
+  font-weight: 650;
+}
+
+.step-chip.active {
+  border-color: #0f766e;
+  background: #e2f5f1;
+  color: #0b4f4a;
+}
+
+.step-chip.done {
+  border-color: #86efac;
+  background: #ecfdf5;
+  color: #166534;
+}
+
+.scenario-workbench-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin-bottom: 1rem;
+  align-items: start;
+}
+
+.scenario-session-banner {
+  margin: 0.7rem 0;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  background: #f3f8f7;
+  border: 1px solid #dbe9e6;
+  font-size: 0.78rem;
+}
+
+.playback-spotlight {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0.75rem 0;
+  padding: 0.65rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid #d4e5e2;
+  background: #f6fbfa;
+  font-size: 0.8rem;
+}
+
+.comparison .delta-pos {
+  color: #0f766e;
+  font-weight: 700;
+}
+
+.comparison .delta-neg {
+  color: #b45309;
+  font-weight: 700;
+}
+
+.comparison .delta-neutral {
+  color: var(--muted);
+}
+
+@media (max-width: 960px) {
+  .quick-compare-actions,
+  .scenario-workbench-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 620px) {
+  .function-nav { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
