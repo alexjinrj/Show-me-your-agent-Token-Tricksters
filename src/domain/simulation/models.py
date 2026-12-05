@@ -191,10 +191,18 @@ class PoolTimelineStatus(CanonicalModel):
     busy: int = 0
 
 
+class InventoryTimelineSummary(CanonicalModel):
+    shortage: int = 0
+    low: int = 0
+    healthy: int = 0
+    total_on_hand: Decimal = Decimal("0")
+
+
 class NodeTimelineEntry(CanonicalModel):
     day: int = Field(ge=0)
     nodes: dict[str, NodeTimelineCounts] = Field(default_factory=dict)
     pools: dict[str, PoolTimelineStatus] = Field(default_factory=dict)
+    inventory: InventoryTimelineSummary = Field(default_factory=InventoryTimelineSummary)
 
 
 class SimulationRunResult(CanonicalModel):

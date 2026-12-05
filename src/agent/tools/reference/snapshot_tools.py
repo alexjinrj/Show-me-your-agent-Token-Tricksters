@@ -25,7 +25,12 @@ from domain.analytics.catalog import (
     sample_values,
 )
 from domain.analytics.diagnosis import diagnose
-from domain.analytics.metrics import balances_by_account, inventory_risk, sales_summary
+from domain.analytics.metrics import (
+    balances_by_account,
+    business_performance,
+    inventory_risk,
+    sales_summary,
+)
 from domain.analytics.operation_model import OperationModel
 from domain.analytics.query import DatasetQuery, run_query
 from domain.process.catalog import RuntimeProcessCatalog
@@ -123,6 +128,7 @@ def make_snapshot_tools(
             if row["needs_reorder"]
         ]
         balances = balances_by_account(tables["opening_balances"])
+        performance = business_performance(tables, as_of=snapshot.manifest.as_of_time)
         payload: dict[str, Any] = {
             "snapshot_id": snapshot.manifest.snapshot_id,
             "snapshot_hash": snapshot.manifest.content_hash,
@@ -134,6 +140,11 @@ def make_snapshot_tools(
                 "cash_balance": balances.get("CASH", Decimal()),
                 "accounts_receivable": balances.get("ACCOUNTS_RECEIVABLE", Decimal()),
                 "accounts_payable": balances.get("ACCOUNTS_PAYABLE", Decimal()),
+            },
+            "performance": {
+                "period": performance["period"],
+                **performance["kpis"],
+                "definitions": performance["definitions"],
             },
             "status_counts": sales["status_counts"],
             "top_reorder_candidates": reorder[:8],

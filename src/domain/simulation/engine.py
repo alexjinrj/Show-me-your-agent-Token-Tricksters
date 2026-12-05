@@ -28,6 +28,7 @@ from domain.serialization import canonical_hash, canonical_json, parse_datetime
 from domain.simulation.models import (
     AccountingImpact,
     AccountingLine,
+    InventoryTimelineSummary,
     NodeTimelineCounts,
     NodeTimelineEntry,
     PoolTimelineStatus,
@@ -745,6 +746,74 @@ def _day_zero_blocked_counts(context: RunContext) -> dict[str, int]:
     return blocked_by_node
 
 
+def _inventory_timeline_summary(context: RunContext, day: int) -> InventoryTimelineSummary:
+    """Summarize daily inventory status (shortage/low/healthy) aligned with OperationModel."""
+    reorder_by_sku = {
+        str(rec.data["sku"]): _decimal(rec.data.get("reorder_point", 0))
+        for rec in context.state.records_of_type("item")
+    }
+    inv_records = context.state.records_of_type("inventory_position")
+    on_hand_by_sku = {
+        str(rec.data["sku"]): _decimal(rec.data.get("quantity_on_hand", 0)) for rec in inv_records
+    }
+    total_on_hand = sum(on_hand_by_sku.values(), Decimal("0"))
+
+    shortage = 0
+    low = 0
+    healthy = 0
+
+    if day == 0:
+        o2c = context.config.definition("order_to_cash")
+        gate_nodes = {
+            act.id
+            for act in o2c.activities
+            if any(op.wait_if_insufficient for op in act.operations)
+        }
+        demand: dict[str, Decimal] = {}
+        for so in context.state.records_of_type("sales_order"):
+            if (
+                str(so.data.get("current_activity_id", "")) in gate_nodes
+                and str(so.data.get("status", "")) != "paid"
+            ):
+                sku = str(so.data.get("sku", ""))
+                demand[sku] = demand.get(sku, Decimal("0")) + _decimal(so.data.get("quantity", 0))
+        for sku in sorted(set(on_hand_by_sku) | set(demand)):
+            on_hand = on_hand_by_sku.get(sku, Decimal("0"))
+            reorder = reorder_by_sku.get(sku, Decimal("0"))
+            net_after = on_hand - demand.get(sku, Decimal("0"))
+            if net_after < 0:
+                shortage += 1
+            elif on_hand <= reorder:
+                low += 1
+            else:
+                healthy += 1
+    else:
+        blocked_skus: set[str] = set()
+        for subject_id, _ in context.stock_blocked:
+            try:
+                subj = context.state.record(subject_id)
+                sku = str(subj.data.get("sku", ""))
+                if sku:
+                    blocked_skus.add(sku)
+            except ValueError:
+                continue
+        for sku, on_hand in sorted(on_hand_by_sku.items()):
+            reorder = reorder_by_sku.get(sku, Decimal("0"))
+            if sku in blocked_skus:
+                shortage += 1
+            elif on_hand <= reorder:
+                low += 1
+            else:
+                healthy += 1
+
+    return InventoryTimelineSummary(
+        shortage=shortage,
+        low=low,
+        healthy=healthy,
+        total_on_hand=_number(total_on_hand),
+    )
+
+
 def _record_node_timeline(context: RunContext, day: int) -> None:
     queued_counts: dict[str, int] = {}
     in_progress_counts: dict[str, int] = {}
@@ -801,7 +870,14 @@ def _record_node_timeline(context: RunContext, day: int) -> None:
         )
         for name, pool in sorted(context.pools.items())
     }
-    context.node_timeline.append(NodeTimelineEntry(day=day, nodes=nodes, pools=pools))
+    context.node_timeline.append(
+        NodeTimelineEntry(
+            day=day,
+            nodes=nodes,
+            pools=pools,
+            inventory=_inventory_timeline_summary(context, day),
+        )
+    )
 
 
 def _checkpoint(context: RunContext, day: int) -> None:

@@ -6,7 +6,12 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from typing import Any, cast
 
-from domain.analytics.metrics import balances_by_account, inventory_risk, sales_summary
+from domain.analytics.metrics import (
+    balances_by_account,
+    business_performance,
+    inventory_risk,
+    sales_summary,
+)
 from domain.serialization import canonical_data
 from domain.snapshot.models import DataSnapshot
 from domain.snapshot.tables import build_tables, records_of
@@ -163,6 +168,13 @@ class BusinessDashboardService:
                     "requires event history and is therefore not inferred here."
                 ),
             }
+        )
+
+    def performance(self) -> dict[str, Any]:
+        """Gross margin, inventory turnover, trend buckets and top SKUs (Data & BI page)."""
+
+        return _serialize(
+            business_performance(self.tables, as_of=self.snapshot.manifest.as_of_time)
         )
 
     def overview(self) -> dict[str, Any]:

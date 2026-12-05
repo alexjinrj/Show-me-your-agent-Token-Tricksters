@@ -217,3 +217,7 @@ def test_node_timeline_matches_operation_model_at_day_zero(
         "sales_staff",
         "warehouse_staff",
     }
+    inv0 = result.node_timeline[0].inventory
+    assert inv0.shortage == sum(1 for r in op_model["inventory_pool"] if r["status"] == "shortage")
+    assert inv0.low == sum(1 for r in op_model["inventory_pool"] if r["status"] == "low")
+    assert inv0.healthy == sum(1 for r in op_model["inventory_pool"] if r["status"] == "healthy")

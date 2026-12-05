@@ -51,6 +51,12 @@ def test_index_has_unified_operations_flow_map() -> None:
         assert control_id in index
     assert 'id="chat-form"' in index
     assert 'id="ops-flow-canvas"' in index
+    assert 'id="ops-canvas-world"' in index
+    assert 'id="ops-canvas-nodes"' in index
+    assert 'id="ops-canvas-controls"' in index
+    assert 'id="ops-canvas-legend"' in index
+    assert 'id="whatif-view-toggle"' in index
+    assert 'id="ops-resource-pools"' not in index
     assert 'id="ops-mode-actual"' in index
     assert 'id="ops-mode-whatif"' in index
     assert 'id="whatif-run-btn"' in index
@@ -65,8 +71,12 @@ def test_index_has_unified_operations_flow_map() -> None:
     assert 'data-page="sales"' not in index
     assert 'data-page="inventory"' not in index
     assert 'data-page="accounting"' not in index
-    assert 'id="overview-order-status"' in index
-    assert 'id="overview-inventory-risk"' in index
+    for chart_id in ("overview-kpis", "trend-sales", "trend-orders", "top-skus"):
+        assert f'id="{chart_id}"' in index
+    assert 'id="sidebar-ai-status"' in index
+    assert "HomeNest" not in index
+    assert "sidebar-note" not in index
+    assert "Operating Model" in index
     assert 'id="import-dataset-dialog"' in index
     for removed in ("custom-table-dialog", "replace-table-dialog", "row-editor-dialog"):
         assert f'id="{removed}"' not in index

@@ -3,38 +3,34 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>HomeNest Business Coordinator</title>
-    <link rel="stylesheet" href="/styles.css?v=ux-refactor-20261205" />
+    <title>Alex · Business Coordinator</title>
+    <link rel="stylesheet" href="/styles.css?v=alex-bi-20261206" />
   </head>
   <body>
     <div class="app-shell">
       <aside class="app-sidebar" aria-label="Business module navigation">
         <div class="sidebar-brand">
-          <div class="brand-mark" aria-hidden="true">HN</div>
-          <div><strong>HomeNest</strong><small>Business Coordinator</small></div>
+          <div class="brand-mark" aria-hidden="true">A</div>
+          <div><strong>Alex</strong><small>Business Coordinator</small></div>
         </div>
 
         <p class="nav-label">WORKSPACE</p>
         <nav class="function-nav">
           <button type="button" data-page-target="overview" aria-label="Data and BI" title="Data & BI" class="active" aria-current="page">
-            <span class="nav-icon">01</span><span><b>Data &amp; BI</b><small>Tables, CRUD &amp; visual KPIs</small></span>
+            <span class="nav-icon">01</span><span><b>Data &amp; BI</b><small>Key metrics, trends &amp; data</small></span>
           </button>
-          <button type="button" data-page-target="operations" aria-label="Operations" title="Operations">
-            <span class="nav-icon">02</span><span><b>Operations</b><small>Enterprise flow &amp; what-if</small></span>
+          <button type="button" data-page-target="operations" aria-label="Operating Model" title="Operating Model">
+            <span class="nav-icon">02</span><span><b>Operating Model</b><small>Process flow &amp; what-if</small></span>
           </button>
           <button type="button" data-page-target="assistant" aria-label="AI Insights" title="AI Insights">
             <span class="nav-icon">03</span><span><b>AI Insights</b><small>Streaming analysis &amp; evidence</small></span>
           </button>
         </nav>
 
-        <div class="sidebar-note">
-          <b>Read-only snapshot boundary</b>
-          <p>Table edits publish a new DataSnapshot. Simulations and Agent tools never mutate Actual State.</p>
-        </div>
-        <div class="sidebar-footer">
-          <span class="runtime-dot"></span>
-          <div><b>Unified Runtime</b><small>Actual &amp; simulated views</small></div>
-        </div>
+        <button id="sidebar-ai-status" class="sidebar-footer ai-link-status" type="button" data-health="checking" title="Click to test the AI connection">
+          <span class="runtime-dot" aria-hidden="true"></span>
+          <span><b id="sidebar-ai-label">AI · checking…</b><small id="sidebar-ai-detail">Model connection</small></span>
+        </button>
       </aside>
 
       <div class="app-main">
@@ -72,52 +68,44 @@
                   <button id="open-import-dataset-btn" class="secondary-button-dark" type="button">Import dataset (8 CSV)</button>
                 </div>
               </div>
-              <div id="bi-view-tabs" class="bi-view-tabs" role="tablist" aria-label="Overview display mode">
-                <button type="button" data-bi-view="both" class="active">All (BI + Tables)</button>
-                <button type="button" data-bi-view="tables">Tables</button>
-                <button type="button" data-bi-view="charts">Executive Charts</button>
-              </div>
             </div>
 
-            <section id="bi-charts-section" class="panel hero-panel">
+            <section id="bi-charts-section" class="panel hero-panel bi-performance">
               <div class="panel-heading">
-                <div><p class="module-kicker">EXECUTIVE BI SUMMARY</p><h2>Business health &amp; cross-module signals</h2></div>
-                <span class="badge">Actual Snapshot</span>
+                <div><p class="module-kicker">KEY METRICS</p><h2>Business performance</h2></div>
+                <span id="bi-period-badge" class="badge">Actual snapshot</span>
               </div>
-              <p class="section-lead">Live read-only aggregations computed deterministically from your current DataSnapshot.</p>
-              <div id="overview-kpis" class="module-stats loading-block">Loading module signals…</div>
-              <div class="overview-visual-grid" aria-label="Business performance charts">
-                <section class="overview-chart-card">
-                  <div class="chart-heading"><h3>Order pipeline</h3><span>Current snapshot</span></div>
-                  <div id="overview-order-status" class="overview-chart"></div>
+              <div id="overview-kpis" class="bi-kpi-grid loading-block" aria-live="polite">Loading key metrics…</div>
+              <div class="bi-trend-grid" aria-label="Business trend charts">
+                <section class="overview-chart-card bi-chart-card bi-chart-wide">
+                  <div class="chart-heading"><h3>Sales &amp; gross profit</h3><span id="trend-sales-unit">SGD</span></div>
+                  <div id="trend-sales-legend" class="bi-legend"></div>
+                  <div id="trend-sales" class="bi-chart" role="img" aria-label="Sales and gross profit over time"></div>
                 </section>
-                <section class="overview-chart-card">
-                  <div class="chart-heading"><h3>Inventory risk</h3><span>Rule-based</span></div>
-                  <div id="overview-inventory-risk" class="overview-chart"></div>
+                <section class="overview-chart-card bi-chart-card">
+                  <div class="chart-heading"><h3>Orders placed, by current status</h3><span id="trend-orders-unit">Orders</span></div>
+                  <div id="trend-orders-legend" class="bi-legend"></div>
+                  <div id="trend-orders" class="bi-chart" role="img" aria-label="Orders placed per period by status"></div>
                 </section>
-                <section class="overview-chart-card">
-                  <div class="chart-heading"><h3>Financial position</h3><span>SGD</span></div>
-                  <div id="overview-financial-position" class="overview-chart"></div>
+                <section class="overview-chart-card bi-chart-card">
+                  <div class="chart-heading"><h3>Top SKUs by sales</h3><span>SGD · gross margin</span></div>
+                  <div id="top-skus" class="bi-sku-bars"></div>
                 </section>
-                <div class="overview-chart-card">
-                  <div class="chart-heading"><h3>Process workload</h3><span>Active objects</span></div>
-                  <div id="overview-process-workload" class="overview-chart"></div>
-                </div>
               </div>
             </section>
 
             <section id="data-explorer-panel" class="panel data-explorer-panel" aria-labelledby="data-explorer-heading">
               <div class="panel-heading">
                 <div>
-                  <p class="module-kicker">IMPORTED DATA (READ-ONLY)</p>
-                  <h2 id="data-explorer-heading">The 8 tables of the current snapshot</h2>
+                  <p class="module-kicker">DATA PREVIEW</p>
+                  <h2 id="data-explorer-heading">Imported tables</h2>
                 </div>
                 <div class="explorer-head-actions">
                   <button id="toggle-upload-guide" class="secondary-button-dark" type="button">Import guide (8 files)</button>
                   <button id="export-table-csv" class="secondary-button-dark" type="button">Export CSV</button>
                 </div>
               </div>
-              <p class="section-lead">Data changes only by importing a complete dataset (all 8 CSV files, validated together). To explore changes, switch to What-if mode in Operations.</p>
+              <p class="section-lead">Data changes only by importing a complete dataset (all 8 CSV files, validated together). To explore changes, switch to What-if mode in Operating Model.</p>
 
               <section id="upload-guide-panel" class="upload-guide-panel" hidden></section>
 
@@ -134,17 +122,6 @@
                     <button id="download-table-template-btn" class="secondary-button-dark" type="button">CSV template</button>
                   </div>
                 </div>
-              </div>
-
-              <div class="explorer-visual-strip">
-                <div id="data-table-kpis" class="explorer-kpis"></div>
-                <section class="overview-chart-card explorer-chart-card">
-                  <div class="chart-heading">
-                    <h3 id="data-table-chart-title">Distribution</h3>
-                    <span class="badge">Exact slice</span>
-                  </div>
-                  <div id="data-table-chart" class="overview-chart"></div>
-                </section>
               </div>
 
               <div class="explorer-grid-toolbar">
@@ -210,6 +187,10 @@
                     </div>
                   </div>
                   <div class="whatif-run-controls">
+                    <div id="whatif-view-toggle" class="sim-view-toggle" role="tablist" aria-label="Canvas data perspective" hidden>
+                      <button id="sim-view-alt" type="button" data-sim-view="alternative" class="sim-view-btn active" role="tab" aria-selected="true">Simulated</button>
+                      <button id="sim-view-base" type="button" data-sim-view="baseline" class="sim-view-btn" role="tab" aria-selected="false">Baseline</button>
+                    </div>
                     <label class="whatif-horizon-label">
                       <span>Horizon</span>
                       <select id="whatif-horizon" aria-label="Simulation horizon days">
@@ -228,20 +209,27 @@
               <div id="whatif-zero-impact" class="whatif-zero-impact" hidden></div>
 
               <div class="ops-workspace-body">
-                <div id="ops-flow-canvas" class="ops-flow-canvas" aria-label="Enterprise process flow map">
-                  <svg id="ops-flow-svg" class="ops-flow-svg" aria-hidden="true"></svg>
-                  <div id="ops-lane-o2c" class="flow-lane" data-process-id="order_to_cash"></div>
-                  <div id="ops-shared-resources" class="shared-resources-band">
-                    <div class="shared-band-section">
-                      <div class="shared-band-label">Shared Staff Pools</div>
-                      <div id="ops-resource-pools" class="resource-pools-row"></div>
-                    </div>
-                    <div class="shared-band-section shared-band-inventory">
-                      <div class="shared-band-label">Shared Inventory Pool</div>
-                      <div id="ops-inventory-pool" class="inventory-pool-summary"></div>
-                    </div>
+                <div id="ops-flow-canvas" class="ops-flow-canvas" aria-label="Interactive enterprise process flow canvas">
+                  <div id="ops-canvas-world" class="ops-canvas-world">
+                    <div id="ops-lane-band-o2c" class="canvas-lane-band" data-process-id="order_to_cash"></div>
+                    <div id="ops-lane-band-p2p" class="canvas-lane-band" data-process-id="procure_to_pay"></div>
+                    <svg id="ops-flow-svg" class="ops-flow-svg" aria-hidden="true"></svg>
+                    <div id="ops-canvas-edge-labels" class="ops-canvas-edge-labels" aria-hidden="true"></div>
+                    <div id="ops-canvas-nodes" class="ops-canvas-nodes"></div>
                   </div>
-                  <div id="ops-lane-p2p" class="flow-lane" data-process-id="procure_to_pay"></div>
+                  <div id="ops-canvas-controls" class="ops-canvas-controls" aria-label="Canvas controls">
+                    <button id="canvas-zoom-out" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+                    <span id="canvas-zoom-label" class="mono">100%</span>
+                    <button id="canvas-zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+                    <button id="canvas-fit-btn" type="button" title="Fit all nodes into view">Fit</button>
+                    <button id="canvas-reset-layout-btn" type="button" title="Reset node positions">Reset layout</button>
+                  </div>
+                  <div id="ops-canvas-legend" class="ops-canvas-legend" aria-label="Arrow legend">
+                    <span class="legend-item"><i class="legend-swatch flow"></i>Process flow</span>
+                    <span class="legend-item"><i class="legend-swatch blocked"></i>Blocked ahead</span>
+                    <span class="legend-item"><i class="legend-swatch replenish"></i>Replenish stock</span>
+                    <span class="legend-item"><i class="legend-swatch consume"></i>Reserve / deduct stock</span>
+                  </div>
                 </div>
 
                 <aside id="ops-inspector-drawer" class="ops-drawer" hidden aria-label="Contextual inspector">
@@ -341,6 +329,6 @@
       <div id="import-dataset-status" class="upload-status" role="status" aria-live="polite"></div>
     </dialog>
 
-    <script src="/app.js?v=ux-refactor-20261205"></script>
+    <script src="/app.js?v=alex-bi-20261206"></script>
   </body>
 </html>

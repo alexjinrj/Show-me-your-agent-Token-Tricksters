@@ -8,6 +8,7 @@ const state = {
   chatBusy: false,
   processes: [],
   operationModel: null,
+  simulationLevers: null,
   snapshotMeta: null,
   tracedObjectNumber: null,
   dataTables: [],
@@ -19,20 +20,29 @@ const state = {
   tableSortDir: "asc",
   tablePage: 1,
   tablePageSize: "15",
-  biView: "both",
+  overviewPayload: null,
   opsMode: "actual",
   selectedInspector: null,
-  highlightedPool: null,
+  highlightedRole: null,
   highlightedInventory: false,
   whatif: {
     changes: [],
     nextChangeId: 1,
     horizonDays: 14,
     seed: 42,
+    viewSide: "alternative",
     baselineSessionId: null,
     altSessionId: null,
     compareResult: null,
     auditLoadedRunId: null,
+  },
+  canvas: {
+    panX: 18,
+    panY: 16,
+    zoom: 1,
+    positions: {},
+    initialized: false,
+    suppressClickUntil: 0,
   },
   playback: { timer: null, day: 0, maxDay: 0 },
 };
@@ -73,7 +83,7 @@ function el(tag, className, text) {
   return node;
 }
 
-// ---- Enterprise Flow Map & Unified Operations Workspace ----------------------
+// ---- Interactive Enterprise Flow Canvas & Live What-if Operation Model ------
 
 const WORKLOAD_TONES = {
   blocked: "tone-bad",
@@ -90,6 +100,11 @@ const WORKLOAD_LABELS = {
   flowing: "● Flowing",
   idle: "○ Idle",
 };
+
+const CANVAS_NODE_W = 174;
+const CANVAS_NODE_H = 128;
+const CANVAS_INV_W = 280;
+const CANVAS_INV_H = 114;
 
 function tableWriteHeaders() {
   const token = document.getElementById("data-upload-token")?.value?.trim();
@@ -111,29 +126,229 @@ function formatAsOfDate(isoValue) {
   }).format(parsed);
 }
 
-function getEffectivePoolCapacity(pool) {
-  const baseCap = Number(pool.capacity_units || 0);
-  if (state.opsMode !== "whatif") return baseCap;
-  const deltaSum = state.whatif.changes
-    .filter((c) => c.event_type === "resource_capacity_changed" && c.resource_type === pool.resource_type)
-    .reduce((acc, c) => acc + Number(c.capacity_delta || 0), 0);
-  return Math.max(1, baseCap + deltaSum);
+function getStagedOverrides() {
+  const staffDeltas = {};
+  const durationOverrides = {};
+  const paramOverrides = {};
+  for (const ch of state.whatif.changes) {
+    if (ch.event_type === "resource_capacity_changed") {
+      staffDeltas[ch.resource_type] = (staffDeltas[ch.resource_type] || 0) + Number(ch.capacity_delta || 0);
+    } else if (ch.event_type === "activity_duration_changed") {
+      durationOverrides[`${ch.process_id}.${ch.activity_id}`] = Number(ch.hours);
+    } else if (ch.event_type === "process_parameter_changed") {
+      paramOverrides[`${ch.process_id}.${ch.parameter}`] = Number(ch.value);
+    }
+  }
+  return { staffDeltas, durationOverrides, paramOverrides };
 }
 
-function getTimelineNodeSnapshot(side, day, nodeKey) {
-  const timeline = side?.node_timeline || [];
-  const entry = timeline[day] || timeline[timeline.length - 1];
-  return entry?.nodes?.[nodeKey] || null;
+function getEffectiveRoleCapacity(resourceType, baseCap) {
+  const base = Number(baseCap || 0);
+  if (state.opsMode !== "whatif" || !resourceType) return base;
+  const { staffDeltas } = getStagedOverrides();
+  return Math.max(1, base + (staffDeltas[resourceType] || 0));
 }
 
-function getTimelinePoolSnapshot(side, day, resourceType) {
-  const timeline = side?.node_timeline || [];
-  const entry = timeline[day] || timeline[timeline.length - 1];
-  return entry?.pools?.[resourceType] || null;
+function getParameterNameForQueue(processId, queue) {
+  const lever = (state.simulationLevers?.step_durations || []).find(
+    (s) => s.process_id === processId && s.step === queue.node_id
+  );
+  if (lever?.set_by_parameter) return lever.set_by_parameter;
+  const known = {
+    "order_to_cash.collect_customer_payment": "customer_payment_delay_hours",
+    "procure_to_pay.pay_supplier": "supplier_payment_terms_hours",
+  };
+  return known[`${processId}.${queue.node_id}`] || null;
 }
 
-function findLaneAndQueue(processId, nodeId) {
-  const lanes = state.operationModel?.lanes || [];
+function computeCumulativeCompleted(timeline, upToDay, nodeKey) {
+  let sum = 0;
+  for (let d = 0; d <= upToDay && d < timeline.length; d++) {
+    sum += Number(timeline[d]?.nodes?.[nodeKey]?.completed_today || 0);
+  }
+  return sum;
+}
+
+function deriveSimulatedWorkloadStatus(blocked, drainHours, queued, inProgress, movedOn) {
+  if (blocked > 0) return "blocked";
+  if (drainHours != null && Number(drainHours) >= 4) return "bottleneck";
+  if (queued > 0 || inProgress > 0) return "active";
+  return movedOn > 0 ? "flowing" : "idle";
+}
+
+/**
+ * Project the base OperationModel with either staged What-if parameters or live
+ * simulation results from compareResult.node_timeline[day], directly updating
+ * node queues, blocked counts, staffing, drain hours, statuses, and inventory.
+ */
+function buildDisplayedModel() {
+  const base = state.operationModel;
+  if (!base) return null;
+
+  const { staffDeltas, durationOverrides, paramOverrides } = getStagedOverrides();
+  const isWhatIf = state.opsMode === "whatif";
+  const compare = isWhatIf ? state.whatif.compareResult : null;
+  const viewSide = state.whatif.viewSide === "baseline" ? "baseline" : "alternative";
+
+  if (!compare) {
+    const lanes = (base.lanes || []).map((lane) => ({
+      ...lane,
+      queues: (lane.queues || []).map((q) => {
+        const nodeKey = `${lane.process_id}.${q.node_id}`;
+        const baseCap = Number(q.capacity_units || 0);
+        const effCap = getEffectiveRoleCapacity(q.resource_type, baseCap);
+        const paramName = getParameterNameForQueue(lane.process_id, q);
+        const paramVal = paramName ? paramOverrides[`${lane.process_id}.${paramName}`] : undefined;
+        const overriddenHours =
+          durationOverrides[nodeKey] !== undefined ? durationOverrides[nodeKey] : paramVal;
+        return {
+          ...q,
+          staged_capacity_units: isWhatIf && q.resource_type ? effCap : baseCap,
+          staged_duration_hours: isWhatIf && overriddenHours !== undefined ? overriddenHours : q.duration_hours,
+          has_staged_change:
+            isWhatIf &&
+            ((q.resource_type && (staffDeltas[q.resource_type] || 0) !== 0) || overriddenHours !== undefined),
+        };
+      }),
+    }));
+    return {
+      ...base,
+      lanes,
+      isSimulatedView: false,
+      simDay: 0,
+      simViewSide: null,
+      simulated_inventory: null,
+      baseline_inventory: null,
+    };
+  }
+
+  const sideObj = compare[viewSide] || compare.alternative;
+  const sideTimeline = sideObj?.node_timeline || [];
+  const baseTimeline = compare.baseline?.node_timeline || [];
+  const altTimeline = compare.alternative?.node_timeline || [];
+  const day = Math.max(0, Math.min(state.playback.day || 0, Math.max(0, sideTimeline.length - 1)));
+  const dayEntry = sideTimeline[day] || sideTimeline[sideTimeline.length - 1] || {};
+  const baseEntry = baseTimeline[day] || baseTimeline[baseTimeline.length - 1] || {};
+  const altEntry = altTimeline[day] || altTimeline[altTimeline.length - 1] || {};
+
+  let bestBottleneckKey = null;
+  let bestBottleneckScore = [-1, -1];
+
+  const lanes = (base.lanes || []).map((lane) => {
+    let laneActive = 0;
+    let laneBlocked = 0;
+    let laneTerminalDone = 0;
+
+    const queues = (lane.queues || []).map((q) => {
+      const nodeKey = `${lane.process_id}.${q.node_id}`;
+      const nodeSnap = dayEntry.nodes?.[nodeKey];
+      const baseSnap = baseEntry.nodes?.[nodeKey];
+      const altSnap = altEntry.nodes?.[nodeKey];
+      const poolSnap = q.resource_type ? dayEntry.pools?.[q.resource_type] : null;
+
+      const queued = nodeSnap ? Number(nodeSnap.queued || 0) : Number(q.queue_depth || 0);
+      const blocked = nodeSnap ? Number(nodeSnap.blocked || 0) : Number(q.blocked_count || 0);
+      const inProgress = nodeSnap ? Number(nodeSnap.in_progress || 0) : 0;
+      const completedToday = nodeSnap ? Number(nodeSnap.completed_today || 0) : 0;
+      const completedCumulative = nodeSnap
+        ? computeCumulativeCompleted(sideTimeline, day, nodeKey)
+        : 0;
+
+      const cap = poolSnap ? Number(poolSnap.capacity || 0) : Number(q.capacity_units || 0);
+      const busy = poolSnap ? Number(poolSnap.busy || 0) : 0;
+
+      const paramName = getParameterNameForQueue(lane.process_id, q);
+      const paramVal =
+        viewSide === "alternative" && paramName
+          ? paramOverrides[`${lane.process_id}.${paramName}`]
+          : undefined;
+      const overrideDur =
+        viewSide === "alternative"
+          ? (durationOverrides[nodeKey] !== undefined ? durationOverrides[nodeKey] : paramVal)
+          : undefined;
+      const effDuration =
+        overrideDur !== undefined
+          ? overrideDur
+          : q.duration_hours != null
+            ? Number(q.duration_hours)
+            : null;
+      const drainHours =
+        cap > 0 && effDuration != null ? ((queued * effDuration) / cap).toFixed(2) : null;
+
+      const movedOn = completedCumulative + Number(q.passed_count || 0);
+      const workloadStatus = deriveSimulatedWorkloadStatus(
+        blocked,
+        drainHours,
+        queued,
+        inProgress,
+        movedOn
+      );
+
+      laneActive += queued;
+      laneBlocked += blocked;
+      if (!(q.next && q.next.length)) {
+        laneTerminalDone += Number(q.completed_count || 0) + completedCumulative;
+      }
+
+      if (queued > 0) {
+        if (
+          blocked > bestBottleneckScore[0] ||
+          (blocked === bestBottleneckScore[0] && queued > bestBottleneckScore[1])
+        ) {
+          bestBottleneckScore = [blocked, queued];
+          bestBottleneckKey = nodeKey;
+        }
+      }
+
+      const simBaseQ = baseSnap ? Number(baseSnap.queued || 0) : queued;
+      const simAltQ = altSnap ? Number(altSnap.queued || 0) : queued;
+
+      return {
+        ...q,
+        queue_depth: queued,
+        blocked_count: blocked,
+        in_progress: inProgress,
+        completed_today: completedToday,
+        completed_cumulative: completedCumulative,
+        capacity_units: cap,
+        busy_units: busy,
+        staged_capacity_units: cap,
+        staged_duration_hours: effDuration,
+        estimated_drain_hours: drainHours,
+        workload_status: workloadStatus,
+        sim_baseline_queued: simBaseQ,
+        sim_alt_queued: simAltQ,
+        sim_delta: simAltQ - simBaseQ,
+        has_staged_change: overrideDur !== undefined || (viewSide === "alternative" && q.resource_type && (staffDeltas[q.resource_type] || 0) !== 0),
+      };
+    });
+
+    return {
+      ...lane,
+      active_in_queues: laneActive,
+      blocked_count: laneBlocked,
+      completed_count: laneTerminalDone || lane.completed_count,
+      queues,
+    };
+  });
+
+  return {
+    ...base,
+    summary: {
+      ...(base.summary || {}),
+      top_bottleneck: bestBottleneckKey,
+    },
+    lanes,
+    isSimulatedView: true,
+    simDay: day,
+    simViewSide: viewSide,
+    simulated_inventory: dayEntry.inventory || null,
+    baseline_inventory: baseEntry.inventory || null,
+  };
+}
+
+function findLaneAndQueue(processId, nodeId, modelOverride = null) {
+  const lanes = (modelOverride || state.operationModel)?.lanes || [];
   for (const lane of lanes) {
     if (processId && lane.process_id !== processId) continue;
     const queue = (lane.queues || []).find((q) => q.node_id === nodeId);
@@ -142,47 +357,107 @@ function findLaneAndQueue(processId, nodeId) {
   return null;
 }
 
-function renderOperationsMap() {
-  const model = state.operationModel;
-  if (!model) return;
+function computeDefaultPositions(model) {
+  const positions = {};
+  const o2c = (model.lanes || []).find((l) => l.process_id === "order_to_cash");
+  const p2p = (model.lanes || []).find((l) => l.process_id === "procure_to_pay");
+  const o2cQueues = [...(o2c?.queues || [])].sort((a, b) => Number(a.step_index) - Number(b.step_index));
+  const p2pQueues = [...(p2p?.queues || [])].sort((a, b) => Number(a.step_index) - Number(b.step_index));
 
-  const metaEl = document.getElementById("ops-snapshot-meta");
-  if (metaEl) {
-    const asOfText = formatAsOfDate(model.as_of_time || state.snapshotMeta?.as_of_time);
-    const snapId = (model.snapshot_id || state.snapshotMeta?.snapshot_id || "").slice(0, 8);
-    metaEl.textContent = snapId ? `As of ${asOfText} · Snapshot ${snapId}` : `As of ${asOfText}`;
-  }
-
-  const datalist = document.getElementById("ops-object-datalist");
-  if (datalist) {
-    datalist.innerHTML = "";
-    (model.objects || []).forEach((obj) => {
-      const opt = el("option");
-      opt.value = obj.object_number;
-      opt.textContent = `${obj.object_number} · ${obj.sku} · ${humanize(obj.current_node_id)}`;
-      datalist.appendChild(opt);
-    });
-  }
-
-  const lanesById = new Map((model.lanes || []).map((lane) => [lane.process_id, lane]));
-  renderFlowLane("ops-lane-o2c", lanesById.get("order_to_cash"), model);
-  renderFlowLane("ops-lane-p2p", lanesById.get("procure_to_pay"), model);
-  renderSharedResourcePools(model);
-  renderSharedInventoryPool(model);
-  scheduleDrawFlowConnectors();
+  o2cQueues.forEach((q, idx) => {
+    positions[`order_to_cash.${q.node_id}`] = { x: 42 + idx * 214, y: 78, w: CANVAS_NODE_W, h: CANVAS_NODE_H };
+  });
+  positions.inventory_pool = { x: 750, y: 262, w: CANVAS_INV_W, h: CANVAS_INV_H };
+  p2pQueues.forEach((q, idx) => {
+    positions[`procure_to_pay.${q.node_id}`] = { x: 256 + idx * 214, y: 452, w: CANVAS_NODE_W, h: CANVAS_NODE_H };
+  });
+  return positions;
 }
 
-function renderFlowLane(containerId, lane, model) {
-  const container = document.getElementById(containerId);
-  if (!container) return;
-  container.innerHTML = "";
-  if (!lane) return;
+function ensureCanvasPositions(model) {
+  const defaults = computeDefaultPositions(model);
+  if (!state.canvas.initialized) {
+    state.canvas.positions = defaults;
+    state.canvas.initialized = true;
+    return;
+  }
+  for (const [key, box] of Object.entries(defaults)) {
+    if (!state.canvas.positions[key]) {
+      state.canvas.positions[key] = box;
+    }
+  }
+}
 
+function applyCanvasTransform() {
+  const world = document.getElementById("ops-canvas-world");
+  if (world?.style) {
+    world.style.transform = `translate(${state.canvas.panX}px, ${state.canvas.panY}px) scale(${state.canvas.zoom})`;
+  }
+  const zoomLabel = document.getElementById("canvas-zoom-label");
+  if (zoomLabel) {
+    zoomLabel.textContent = `${Math.round(state.canvas.zoom * 100)}%`;
+  }
+}
+
+function setCanvasZoom(nextZoom, anchorX = null, anchorY = null) {
+  const prevZoom = state.canvas.zoom;
+  const clamped = Math.max(0.45, Math.min(1.65, Number(nextZoom.toFixed(2))));
+  if (anchorX !== null && anchorY !== null) {
+    const worldX = (anchorX - state.canvas.panX) / prevZoom;
+    const worldY = (anchorY - state.canvas.panY) / prevZoom;
+    state.canvas.panX = anchorX - worldX * clamped;
+    state.canvas.panY = anchorY - worldY * clamped;
+  }
+  state.canvas.zoom = clamped;
+  applyCanvasTransform();
+}
+
+function fitCanvasView() {
+  const canvas = document.getElementById("ops-flow-canvas");
+  const boxes = Object.values(state.canvas.positions);
+  if (!canvas || !boxes.length || typeof canvas.getBoundingClientRect !== "function") {
+    applyCanvasTransform();
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const minX = Math.min(...boxes.map((b) => b.x)) - 26;
+  const minY = Math.min(...boxes.map((b) => b.y)) - 52;
+  const maxX = Math.max(...boxes.map((b) => b.x + b.w)) + 26;
+  const maxY = Math.max(...boxes.map((b) => b.y + b.h)) + 44;
+  const worldW = Math.max(400, maxX - minX);
+  const worldH = Math.max(300, maxY - minY);
+  const zoom = Math.max(0.48, Math.min(1.08, Math.min(rect.width / worldW, rect.height / worldH)));
+  state.canvas.zoom = Number(zoom.toFixed(2));
+  state.canvas.panX = Math.round((rect.width - worldW * state.canvas.zoom) / 2 - minX * state.canvas.zoom);
+  state.canvas.panY = Math.round((rect.height - worldH * state.canvas.zoom) / 2 - minY * state.canvas.zoom);
+  applyCanvasTransform();
+}
+
+function resetCanvasLayout() {
+  if (!state.operationModel) return;
+  state.canvas.positions = computeDefaultPositions(state.operationModel);
+  state.canvas.initialized = true;
+  state.canvas.zoom = 1;
+  state.canvas.panX = 18;
+  state.canvas.panY = 16;
+  renderOperationsMap();
+  fitCanvasView();
+}
+
+function renderLaneBandHeader(containerId, lane, isSimulated) {
+  const band = document.getElementById(containerId);
+  if (!band) return;
+  band.innerHTML = "";
+  if (!lane) return;
   const header = el("div", "flow-lane-header");
   const title = el("div", "flow-lane-title");
   title.appendChild(el("span", null, lane.label || humanize(lane.process_id)));
   if (lane.blocked_count > 0) {
     title.appendChild(el("span", "status-pill tone-bad", `${formatNumber(lane.blocked_count)} blocked`));
+  }
+  if (isSimulated) {
+    title.appendChild(el("span", "status-pill tone-info", "Simulated"));
   }
   header.appendChild(title);
   header.appendChild(
@@ -192,283 +467,279 @@ function renderFlowLane(containerId, lane, model) {
       `${formatNumber(lane.active_in_queues)} active · ${formatNumber(lane.completed_count)} completed`
     )
   );
-  container.appendChild(header);
+  band.appendChild(header);
+}
 
-  const track = el("div", "flow-track");
-  const queues = [...(lane.queues || [])].sort((a, b) => Number(a.step_index) - Number(b.step_index));
-  const queueById = new Map(queues.map((q) => [q.node_id, q]));
-  const maxQueue = Math.max(1, ...queues.map((q) => Number(q.queue_depth || 0)));
-  const topBottleneck = model.summary?.top_bottleneck || "";
-  const tracedObj = (model.objects || []).find((o) => o.object_number === state.tracedObjectNumber);
-  const compare = state.opsMode === "whatif" ? state.whatif.compareResult : null;
-  const playDay = state.playback.day;
+function renderOperationsMap() {
+  const displayed = buildDisplayedModel();
+  if (!displayed) return;
+  state.__lastDisplayedModel = displayed;
 
-  const highlightedPoolNodes = new Set();
-  if (state.highlightedPool) {
-    const pool = (model.resource_pools || []).find((p) => p.resource_type === state.highlightedPool);
-    (pool?.assigned_nodes || []).forEach((n) => highlightedPoolNodes.add(n));
+  ensureCanvasPositions(displayed);
+
+  const metaEl = document.getElementById("ops-snapshot-meta");
+  if (metaEl) {
+    const asOfText = formatAsOfDate(displayed.as_of_time || state.snapshotMeta?.as_of_time);
+    const snapId = (displayed.snapshot_id || state.snapshotMeta?.snapshot_id || "").slice(0, 8);
+    if (displayed.isSimulatedView) {
+      const sideText = displayed.simViewSide === "baseline" ? "Baseline" : "Simulated";
+      metaEl.textContent = `${sideText} Day ${displayed.simDay} · Base snapshot ${snapId}`;
+    } else {
+      metaEl.textContent = snapId ? `As of ${asOfText} · Snapshot ${snapId}` : `As of ${asOfText}`;
+    }
   }
 
-  queues.forEach((queue, idx) => {
-    const nodeKey = `${lane.process_id}.${queue.node_id}`;
-    const statusClass = `status-${queue.workload_status || "idle"}`;
-    const isTopBottleneck = topBottleneck === nodeKey;
-    const isSelected =
-      state.selectedInspector?.kind === "node" &&
-      state.selectedInspector.processId === lane.process_id &&
-      state.selectedInspector.nodeId === queue.node_id;
-    const isTraced =
-      tracedObj && tracedObj.process_id === lane.process_id && tracedObj.current_node_id === queue.node_id;
-    const isPoolHighlighted = highlightedPoolNodes.has(nodeKey);
-    const isInvHighlighted = state.highlightedInventory && queue.touches_inventory;
-
-    const classes = ["flow-node", statusClass];
-    if (isTopBottleneck) classes.push("top-bottleneck");
-    if (isSelected) classes.push("selected");
-    if (isTraced) classes.push("traced");
-    if (isPoolHighlighted || isInvHighlighted) classes.push("highlighted");
-
-    const nodeCard = el("div", classes.join(" "));
-    nodeCard.setAttribute("role", "button");
-    nodeCard.setAttribute("tabindex", "0");
-    nodeCard.dataset.processId = lane.process_id;
-    nodeCard.dataset.nodeId = queue.node_id;
-    nodeCard.dataset.nodeKey = nodeKey;
-    const weight = Math.min(1, Number(queue.queue_depth || 0) / maxQueue);
-    if (nodeCard.style) nodeCard.style.setProperty("--queue-weight", weight.toFixed(2));
-    nodeCard.setAttribute(
-      "aria-label",
-      `${queue.label}: ${queue.queue_depth} queued, ${queue.blocked_count || 0} blocked, status ${queue.workload_status}`
-    );
-
-    const openSelf = () => openNodeDrawer(lane.process_id, queue.node_id);
-    nodeCard.addEventListener("click", openSelf);
-    nodeCard.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        openSelf();
-      }
+  const datalist = document.getElementById("ops-object-datalist");
+  if (datalist) {
+    datalist.innerHTML = "";
+    (displayed.objects || []).forEach((obj) => {
+      const opt = el("option");
+      opt.value = obj.object_number;
+      opt.textContent = `${obj.object_number} · ${obj.sku} · ${humanize(obj.current_node_id)}`;
+      datalist.appendChild(opt);
     });
+  }
 
-    const topRow = el("div", "flow-node-top");
-    topRow.appendChild(el("span", "flow-node-title", queue.label));
-    if (queue.has_stock_gate) {
-      const gate = el("span", "flow-node-gate", "🔒");
-      gate.title = "Stock gate: waits if inventory is insufficient";
-      topRow.appendChild(gate);
-    } else if (queue.touches_inventory) {
-      const invIcon = el("span", "flow-node-gate", "📦");
-      invIcon.title = "Touches inventory pool";
-      topRow.appendChild(invIcon);
-    }
-    nodeCard.appendChild(topRow);
+  const lanesById = new Map((displayed.lanes || []).map((lane) => [lane.process_id, lane]));
+  renderLaneBandHeader("ops-lane-band-o2c", lanesById.get("order_to_cash"), displayed.isSimulatedView);
+  renderLaneBandHeader("ops-lane-band-p2p", lanesById.get("procure_to_pay"), displayed.isSimulatedView);
 
-    const baseNodeSnap = compare ? getTimelineNodeSnapshot(compare.baseline, playDay, nodeKey) : null;
-    const altNodeSnap = compare ? getTimelineNodeSnapshot(compare.alternative, playDay, nodeKey) : null;
-    const displayedQueue = altNodeSnap ? altNodeSnap.queued : Number(queue.queue_depth || 0);
-    const displayedBlocked = altNodeSnap ? altNodeSnap.blocked : Number(queue.blocked_count || 0);
+  const nodesLayer = document.getElementById("ops-canvas-nodes");
+  if (!nodesLayer) return;
+  nodesLayer.innerHTML = "";
 
-    const metricsRow = el("div", "flow-node-metrics");
-    metricsRow.appendChild(el("span", "flow-node-depth mono", formatNumber(displayedQueue)));
-    if (displayedBlocked > 0) {
-      metricsRow.appendChild(el("span", "flow-node-blocked mono", `⚠ ${formatNumber(displayedBlocked)}`));
-    }
-    nodeCard.appendChild(metricsRow);
+  const topBottleneck = displayed.summary?.top_bottleneck || "";
+  const tracedObj = (displayed.objects || []).find((o) => o.object_number === state.tracedObjectNumber);
 
-    if (baseNodeSnap && altNodeSnap) {
-      const baseQ = Number(baseNodeSnap.queued);
-      const altQ = Number(altNodeSnap.queued);
-      const delta = altQ - baseQ;
-      const diffClass = delta < 0 ? "improved" : delta > 0 ? "worsened" : "";
-      const arrow = delta < 0 ? `▼${Math.abs(delta)}` : delta > 0 ? `▲${delta}` : "—";
-      nodeCard.appendChild(
-        el("div", `flow-node-diff mono ${diffClass}`.trim(), `${baseQ} → ${altQ} ${arrow}`)
+  (displayed.lanes || []).forEach((lane) => {
+    const queues = [...(lane.queues || [])].sort((a, b) => Number(a.step_index) - Number(b.step_index));
+    queues.forEach((queue) => {
+      const nodeKey = `${lane.process_id}.${queue.node_id}`;
+      const pos = state.canvas.positions[nodeKey] || { x: 40, y: 80, w: CANVAS_NODE_W, h: CANVAS_NODE_H };
+      const statusClass = `status-${queue.workload_status || "idle"}`;
+      const isTopBottleneck = topBottleneck === nodeKey;
+      const isSelected =
+        state.selectedInspector?.kind === "node" &&
+        state.selectedInspector.processId === lane.process_id &&
+        state.selectedInspector.nodeId === queue.node_id;
+      const isTraced =
+        tracedObj && tracedObj.process_id === lane.process_id && tracedObj.current_node_id === queue.node_id;
+      const isRoleHighlighted = state.highlightedRole && queue.resource_type === state.highlightedRole;
+      const isInvHighlighted = state.highlightedInventory && queue.touches_inventory;
+
+      const classes = ["flow-node", statusClass];
+      if (isTopBottleneck) classes.push("top-bottleneck");
+      if (isSelected) classes.push("selected");
+      if (isTraced) classes.push("traced");
+      if (isRoleHighlighted || isInvHighlighted) classes.push("highlighted");
+      if (displayed.isSimulatedView) classes.push("simulated-updated");
+
+      const nodeCard = el("div", classes.join(" "));
+      nodeCard.setAttribute("role", "button");
+      nodeCard.setAttribute("tabindex", "0");
+      nodeCard.dataset.processId = lane.process_id;
+      nodeCard.dataset.nodeId = queue.node_id;
+      nodeCard.dataset.nodeKey = nodeKey;
+      if (nodeCard.style) {
+        nodeCard.style.left = `${pos.x}px`;
+        nodeCard.style.top = `${pos.y}px`;
+      }
+      nodeCard.setAttribute(
+        "aria-label",
+        `${queue.label}: ${queue.queue_depth} queued, ${queue.blocked_count || 0} blocked, status ${queue.workload_status}`
       );
-    }
 
-    const footer = el("div", "flow-node-footer");
-    footer.appendChild(
-      el("span", "flow-node-status-tag", WORKLOAD_LABELS[queue.workload_status] || queue.workload_status)
-    );
-    footer.appendChild(
-      el(
-        "span",
-        "flow-node-role",
-        queue.resource_type ? humanize(queue.resource_type).replace(" Staff", "") : "Auto/Wait"
-      )
-    );
-    nodeCard.appendChild(footer);
-
-    if (state.opsMode === "whatif") {
-      if (queue.node_id === "receive_order") {
-        const addBtn = el("button", "flow-node-action", "+ Insert order");
-        addBtn.type = "button";
-        addBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          openNodeDrawer(lane.process_id, queue.node_id);
-        });
-        nodeCard.appendChild(addBtn);
-      } else if (queue.node_id === "wait_for_supplier_delivery") {
-        const expBtn = el("button", "flow-node-action", "PO Lead -3d / +3d");
-        expBtn.type = "button";
-        expBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          openNodeDrawer(lane.process_id, queue.node_id);
-        });
-        nodeCard.appendChild(expBtn);
-      }
-    }
-
-    track.appendChild(nodeCard);
-
-    const nextTargets = (queue.next || []).map((n) => n.target).filter((t) => queueById.has(t));
-    if (idx < queues.length - 1 || nextTargets.length > 1) {
-      const nextTargetQueue = nextTargets[0] ? queueById.get(nextTargets[0]) : queues[idx + 1];
-      const arrowWrap = el(
-        "div",
-        `flow-step-arrow ${nextTargetQueue?.workload_status === "blocked" ? "blocked-ahead" : queue.passed_count > 0 ? "flowing" : ""}`.trim()
-      );
-      arrowWrap.appendChild(el("span", null, nextTargets.length > 1 ? "⑂" : "→"));
-      if (queue.passed_count > 0 || queue.queue_depth > 0) {
-        arrowWrap.appendChild(el("span", "flow-dot"));
-      }
-      track.appendChild(arrowWrap);
-    }
-  });
-
-  container.appendChild(track);
-}
-
-function renderSharedResourcePools(model) {
-  const container = document.getElementById("ops-resource-pools");
-  if (!container) return;
-  container.innerHTML = "";
-
-  const compare = state.opsMode === "whatif" ? state.whatif.compareResult : null;
-  const playDay = state.playback.day;
-
-  (model.resource_pools || []).forEach((pool) => {
-    const isActive =
-      state.highlightedPool === pool.resource_type ||
-      (state.selectedInspector?.kind === "pool" && state.selectedInspector.resourceType === pool.resource_type);
-    const card = el("div", `resource-pool-card ${isActive ? "active" : ""}`.trim());
-    card.setAttribute("role", "button");
-    card.setAttribute("tabindex", "0");
-    card.dataset.resourceType = pool.resource_type;
-
-    const selectPool = () => {
-      state.highlightedInventory = false;
-      state.highlightedPool = pool.resource_type;
-      openPoolDrawer(pool.resource_type);
-      renderOperationsMap();
-    };
-    card.addEventListener("click", selectPool);
-    card.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        selectPool();
-      }
-    });
-
-    const baseCap = Number(pool.capacity_units || 0);
-    const effCap = getEffectivePoolCapacity(pool);
-    const delta = effCap - baseCap;
-
-    const head = el("div", "pool-card-head");
-    head.appendChild(el("span", null, humanize(pool.resource_type)));
-    const capLabel =
-      delta !== 0
-        ? `${effCap} (${delta > 0 ? `+${delta}` : delta})`
-        : `${formatNumber(effCap)} staff`;
-    head.appendChild(el("span", "mono", capLabel));
-    card.appendChild(head);
-
-    const simPoolSnap = compare ? getTimelinePoolSnapshot(compare.alternative, playDay, pool.resource_type) : null;
-    let loadPct = 0;
-    if (simPoolSnap && simPoolSnap.capacity > 0) {
-      loadPct = Math.min(100, Math.round((simPoolSnap.busy / simPoolSnap.capacity) * 100));
-    } else if (pool.estimated_drain_hours != null) {
-      loadPct = Math.min(100, Math.max(pool.queued_objects > 0 ? 12 : 0, Math.round(Number(pool.estimated_drain_hours) * 12)));
-    }
-
-    const bar = el("div", "pool-load-bar");
-    const fill = el(
-      "div",
-      `pool-load-fill ${pool.blocked_objects > 0 || loadPct >= 90 ? "bad" : loadPct >= 55 ? "warn" : ""}`.trim()
-    );
-    if (fill.style) fill.style.width = `${loadPct}%`;
-    bar.appendChild(fill);
-    card.appendChild(bar);
-
-    const meta = el("div", "pool-card-meta mono");
-    const drainText =
-      simPoolSnap
-        ? `${simPoolSnap.busy}/${simPoolSnap.capacity} busy`
-        : pool.estimated_drain_hours != null
-          ? `~${formatNumber(pool.estimated_drain_hours, 1)}h drain`
-          : "0h";
-    meta.appendChild(el("span", null, `${formatNumber(pool.queued_objects)} queued`));
-    meta.appendChild(el("span", null, drainText));
-    card.appendChild(meta);
-
-    if (state.opsMode === "whatif") {
-      const stepper = el("div", "pool-stepper");
-      const minusBtn = el("button", null, "−");
-      minusBtn.type = "button";
-      minusBtn.ariaLabel = `Decrease ${humanize(pool.resource_type)} by 1`;
-      minusBtn.disabled = effCap <= 1;
-      minusBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        adjustPoolCapacity(pool.resource_type, -1);
+      const openSelf = () => {
+        if (Date.now() < (state.canvas.suppressClickUntil || 0)) return;
+        openNodeDrawer(lane.process_id, queue.node_id);
+      };
+      nodeCard.addEventListener("click", openSelf);
+      nodeCard.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          openSelf();
+        }
       });
 
-      const plusBtn = el("button", null, "+");
-      plusBtn.type = "button";
-      plusBtn.ariaLabel = `Increase ${humanize(pool.resource_type)} by 1`;
-      plusBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        adjustPoolCapacity(pool.resource_type, 1);
-      });
+      // Top row: Title + stock gate / duration badge
+      const topRow = el("div", "flow-node-top");
+      topRow.appendChild(el("span", "flow-node-title", queue.label));
+      const badges = el("span", "flow-node-badges");
+      if (queue.has_stock_gate) {
+        const gate = el("span", "flow-node-gate", "🔒");
+        gate.title = "Stock gate: waits if inventory is insufficient";
+        badges.appendChild(gate);
+      } else if (queue.touches_inventory) {
+        const invIcon = el("span", "flow-node-gate", "📦");
+        invIcon.title = "Touches inventory pool";
+        badges.appendChild(invIcon);
+      }
+      const durText =
+        queue.staged_duration_hours != null
+          ? `${formatNumber(queue.staged_duration_hours, 1)}h`
+          : queue.duration_kind === "until_field"
+            ? "Due"
+            : "—";
+      const durChanged =
+        queue.staged_duration_hours != null &&
+        queue.duration_hours != null &&
+        Number(queue.staged_duration_hours) !== Number(queue.duration_hours);
+      badges.appendChild(
+        el("span", `flow-node-duration mono ${durChanged ? "overridden" : ""}`.trim(), durText)
+      );
+      topRow.appendChild(badges);
+      nodeCard.appendChild(topRow);
 
-      stepper.appendChild(minusBtn);
-      stepper.appendChild(el("span", "mono", `${effCap}`));
-      stepper.appendChild(plusBtn);
-      card.appendChild(stepper);
-    }
+      // Metrics row: live queue_depth + blocked_count
+      const metricsRow = el("div", "flow-node-metrics");
+      metricsRow.appendChild(el("span", "flow-node-depth mono", formatNumber(queue.queue_depth)));
+      if (Number(queue.blocked_count || 0) > 0) {
+        metricsRow.appendChild(
+          el("span", "flow-node-blocked mono", `⚠ ${formatNumber(queue.blocked_count)}`)
+        );
+      }
+      nodeCard.appendChild(metricsRow);
 
-    container.appendChild(card);
+      // Baseline vs Simulated delta pill when simulation ran
+      if (displayed.isSimulatedView && queue.sim_baseline_queued !== undefined) {
+        const delta = Number(queue.sim_delta || 0);
+        const diffClass = delta < 0 ? "improved" : delta > 0 ? "worsened" : "";
+        const arrow = delta < 0 ? `▼${Math.abs(delta)}` : delta > 0 ? `▲${delta}` : "—";
+        const label =
+          displayed.simViewSide === "baseline"
+            ? `Alt: ${queue.sim_alt_queued}`
+            : `vs Base ${queue.sim_baseline_queued} (${arrow})`;
+        nodeCard.appendChild(el("div", `flow-node-diff mono ${diffClass}`.trim(), label));
+      }
+
+      // On-node Staff Row (replaces separate Shared Staff Pools!)
+      if (queue.resource_type) {
+        const baseCap = Number(queue.capacity_units || 0);
+        const effCap = Number(queue.staged_capacity_units ?? baseCap);
+        const roleShort = humanize(queue.resource_type).replace(" Staff", "");
+        const modified = !displayed.isSimulatedView && effCap !== baseCap;
+        const staffRow = el("div", `flow-node-staff-row ${modified ? "modified" : ""}`.trim());
+        const staffText = displayed.isSimulatedView
+          ? `👥 ${roleShort} ${queue.busy_units ?? 0}/${effCap}`
+          : modified
+            ? `👥 ${roleShort} ${baseCap}→${effCap}`
+            : `👥 ${roleShort} · ${effCap}`;
+        staffRow.appendChild(el("span", "mono", staffText));
+
+        if (state.opsMode === "whatif") {
+          const stepper = el("div", "node-staff-stepper");
+          const minusBtn = el("button", null, "−");
+          minusBtn.type = "button";
+          minusBtn.dataset.staffAction = "dec";
+          minusBtn.dataset.resourceType = queue.resource_type;
+          minusBtn.setAttribute("aria-label", `Decrease ${humanize(queue.resource_type)} by 1`);
+          minusBtn.disabled = effCap <= 1;
+          minusBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            adjustPoolCapacity(queue.resource_type, -1);
+          });
+
+          const plusBtn = el("button", null, "+");
+          plusBtn.type = "button";
+          plusBtn.dataset.staffAction = "inc";
+          plusBtn.dataset.resourceType = queue.resource_type;
+          plusBtn.setAttribute("aria-label", `Increase ${humanize(queue.resource_type)} by 1`);
+          plusBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            adjustPoolCapacity(queue.resource_type, 1);
+          });
+
+          stepper.appendChild(minusBtn);
+          stepper.appendChild(plusBtn);
+          staffRow.appendChild(stepper);
+        }
+        nodeCard.appendChild(staffRow);
+      } else {
+        const autoRow = el("div", "flow-node-staff-row auto");
+        autoRow.appendChild(el("span", null, "⚙ Automated / Wait"));
+        nodeCard.appendChild(autoRow);
+      }
+
+      // Footer: status label + quick What-if action where relevant
+      const footer = el("div", "flow-node-footer");
+      footer.appendChild(
+        el("span", "flow-node-status-tag", WORKLOAD_LABELS[queue.workload_status] || queue.workload_status)
+      );
+      if (state.opsMode === "whatif") {
+        if (queue.node_id === "receive_order") {
+          const addBtn = el("button", "flow-node-action", "+ Order");
+          addBtn.type = "button";
+          addBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openNodeDrawer(lane.process_id, queue.node_id);
+          });
+          footer.appendChild(addBtn);
+        } else if (queue.node_id === "wait_for_supplier_delivery") {
+          const expBtn = el("button", "flow-node-action", "Lead ±d");
+          expBtn.type = "button";
+          expBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openNodeDrawer(lane.process_id, queue.node_id);
+          });
+          footer.appendChild(expBtn);
+        }
+      }
+      nodeCard.appendChild(footer);
+
+      nodesLayer.appendChild(nodeCard);
+    });
   });
+
+  renderInventoryHubNode(displayed, nodesLayer);
+  renderCanvasEdges(displayed);
+  applyCanvasTransform();
 }
 
-function renderSharedInventoryPool(model) {
-  const container = document.getElementById("ops-inventory-pool");
-  if (!container) return;
-  container.innerHTML = "";
-
-  const items = model.inventory_pool || [];
+function renderInventoryHubNode(displayed, nodesLayer) {
+  const items = displayed.inventory_pool || [];
   let shortage = 0;
   let low = 0;
   let healthy = 0;
-  items.forEach((item) => {
-    if (item.status === "shortage") shortage += 1;
-    else if (item.status === "low") low += 1;
-    else healthy += 1;
-  });
+  let totalOnHand = 0;
 
+  if (displayed.simulated_inventory) {
+    shortage = Number(displayed.simulated_inventory.shortage || 0);
+    low = Number(displayed.simulated_inventory.low || 0);
+    healthy = Number(displayed.simulated_inventory.healthy || 0);
+    totalOnHand = Number(displayed.simulated_inventory.total_on_hand || 0);
+  } else {
+    items.forEach((item) => {
+      if (item.status === "shortage") shortage += 1;
+      else if (item.status === "low") low += 1;
+      else healthy += 1;
+      totalOnHand += Number(item.on_hand || 0);
+    });
+  }
+
+  const pos = state.canvas.positions.inventory_pool || { x: 750, y: 262, w: CANVAS_INV_W, h: CANVAS_INV_H };
   const isActive = state.highlightedInventory || state.selectedInspector?.kind === "inventory";
-  const card = el("div", `inventory-pool-card ${isActive ? "active" : ""}`.trim());
-  card.setAttribute("role", "button");
-  card.setAttribute("tabindex", "0");
-  card.dataset.poolKind = "inventory";
+  const hub = el(
+    "div",
+    `inventory-hub-node ${isActive ? "active selected" : ""} ${displayed.isSimulatedView ? "simulated-updated" : ""}`.trim()
+  );
+  hub.setAttribute("role", "button");
+  hub.setAttribute("tabindex", "0");
+  hub.dataset.poolKind = "inventory";
+  hub.dataset.nodeKey = "inventory_pool";
+  if (hub.style) {
+    hub.style.left = `${pos.x}px`;
+    hub.style.top = `${pos.y}px`;
+  }
 
   const openInv = () => {
-    state.highlightedPool = null;
+    if (Date.now() < (state.canvas.suppressClickUntil || 0)) return;
+    state.highlightedRole = null;
     state.highlightedInventory = true;
     openInventoryDrawer();
     renderOperationsMap();
   };
-  card.addEventListener("click", openInv);
-  card.addEventListener("keydown", (event) => {
+  hub.addEventListener("click", openInv);
+  hub.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       openInv();
@@ -476,82 +747,323 @@ function renderSharedInventoryPool(model) {
   });
 
   const head = el("div", "pool-card-head");
-  head.appendChild(el("span", null, "Inventory Pool"));
-  head.appendChild(el("span", "mono", `${items.length} SKUs`));
-  card.appendChild(head);
+  head.appendChild(el("span", null, "Shared Inventory Pool"));
+  head.appendChild(
+    el("span", "mono", `${items.length} SKUs · ${formatNumber(totalOnHand)} units`)
+  );
+  hub.appendChild(head);
 
   const counts = el("div", "inventory-counts-row");
   counts.appendChild(el("span", "inv-pill shortage", `${shortage} shortage`));
   counts.appendChild(el("span", "inv-pill low", `${low} low`));
   counts.appendChild(el("span", "inv-pill healthy", `${healthy} healthy`));
-  card.appendChild(counts);
+  hub.appendChild(counts);
 
-  card.appendChild(
-    el("div", "pool-card-meta", "Links Allocate/Ship (O2C) ↔ Receive Goods (P2P)")
-  );
-  container.appendChild(card);
+  const sub = displayed.isSimulatedView
+    ? `Simulated Day ${displayed.simDay} stock posture · click to restock`
+    : "Receive Goods (P2P) → Stock → Allocate & Ship (O2C)";
+  hub.appendChild(el("div", "pool-card-meta", sub));
+  nodesLayer.appendChild(hub);
 }
 
-function scheduleDrawFlowConnectors() {
-  if (typeof window?.requestAnimationFrame === "function") {
-    window.requestAnimationFrame(drawFlowConnectors);
+function makeSvgElement(tag) {
+  if (typeof document.createElementNS === "function") {
+    return document.createElementNS("http://www.w3.org/2000/svg", tag);
   }
+  return el(tag);
 }
 
-function drawFlowConnectors() {
+function addArrowMarkers(svg) {
+  const defs = makeSvgElement("defs");
+  const specs = [
+    ["arrow-flow", "#00338d"],
+    ["arrow-idle", "#94a3b8"],
+    ["arrow-blocked", "#b83f4c"],
+    ["arrow-replenish", "#15803d"],
+    ["arrow-consume", "#d97706"],
+  ];
+  specs.forEach(([id, color]) => {
+    const marker = makeSvgElement("marker");
+    marker.setAttribute("id", id);
+    marker.setAttribute("viewBox", "0 0 10 10");
+    marker.setAttribute("refX", "8.5");
+    marker.setAttribute("refY", "5");
+    marker.setAttribute("markerWidth", "7");
+    marker.setAttribute("markerHeight", "7");
+    marker.setAttribute("orient", "auto-start-reverse");
+    const poly = makeSvgElement("path");
+    poly.setAttribute("d", "M 0 1.5 L 9 5 L 0 8.5 z");
+    poly.setAttribute("fill", color);
+    marker.appendChild(poly);
+    defs.appendChild(marker);
+  });
+  svg.appendChild(defs);
+}
+
+function chooseEdgePorts(a, b) {
+  const axCenter = a.x + a.w / 2;
+  const ayCenter = a.y + a.h / 2;
+  const bxCenter = b.x + b.w / 2;
+  const byCenter = b.y + b.h / 2;
+  const dx = bxCenter - axCenter;
+  const dy = byCenter - ayCenter;
+
+  if (Math.abs(dy) > Math.abs(dx) * 0.95 && Math.abs(dy) > 85) {
+    if (dy > 0) {
+      return {
+        x1: axCenter,
+        y1: a.y + a.h,
+        x2: bxCenter,
+        y2: b.y,
+        vertical: true,
+      };
+    }
+    return {
+      x1: axCenter,
+      y1: a.y,
+      x2: bxCenter,
+      y2: b.y + b.h,
+      vertical: true,
+    };
+  }
+  if (dx >= -20) {
+    return {
+      x1: a.x + a.w,
+      y1: ayCenter,
+      x2: b.x,
+      y2: byCenter,
+      vertical: false,
+    };
+  }
+  return {
+    x1: a.x,
+    y1: ayCenter,
+    x2: b.x + b.w,
+    y2: byCenter,
+    vertical: false,
+  };
+}
+
+function renderCanvasEdges(displayed) {
   const svg = document.getElementById("ops-flow-svg");
-  const canvas = document.getElementById("ops-flow-canvas");
-  if (!svg || !canvas || typeof canvas.getBoundingClientRect !== "function") return;
+  const labelsLayer = document.getElementById("ops-canvas-edge-labels");
+  if (!svg) return;
   svg.innerHTML = "";
-  const canvasRect = canvas.getBoundingClientRect();
-  if (!canvasRect.width || !canvasRect.height) return;
-  svg.setAttribute("viewBox", `0 0 ${canvasRect.width} ${canvasRect.height}`);
+  if (labelsLayer) labelsLayer.innerHTML = "";
+  addArrowMarkers(svg);
 
-  const model = state.operationModel;
-  if (!model) return;
-
-  const nodeElMap = new Map();
-  document.querySelectorAll(".flow-node[data-node-key]").forEach((nodeEl) => {
-    nodeElMap.set(nodeEl.dataset.nodeKey, nodeEl);
+  const positions = state.canvas.positions;
+  const queueByKey = new Map();
+  (displayed.lanes || []).forEach((lane) => {
+    (lane.queues || []).forEach((q) => {
+      queueByKey.set(`${lane.process_id}.${q.node_id}`, { lane, q });
+    });
   });
 
-  const drawPath = (fromEl, toEl, cls) => {
-    if (!fromEl || !toEl || typeof fromEl.getBoundingClientRect !== "function") return;
-    const a = fromEl.getBoundingClientRect();
-    const b = toEl.getBoundingClientRect();
-    const x1 = a.left + a.width / 2 - canvasRect.left;
-    const y1 = a.top + a.height / 2 - canvasRect.top;
-    const x2 = b.left + b.width / 2 - canvasRect.left;
-    const y2 = b.top + b.height / 2 - canvasRect.top;
-    const midY = (y1 + y2) / 2;
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`);
-    path.setAttribute("class", cls);
+  const drawEdge = (fromKey, toKey, cls, markerId, pillText, pillTone, labelBias = 0) => {
+    const a = positions[fromKey];
+    const b = positions[toKey];
+    if (!a || !b) return;
+    const pts = chooseEdgePorts(a, b);
+    let dStr;
+    if (pts.vertical) {
+      const midY = (pts.y1 + pts.y2) / 2;
+      dStr = `M ${pts.x1} ${pts.y1} C ${pts.x1} ${midY}, ${pts.x2} ${midY}, ${pts.x2} ${pts.y2}`;
+    } else {
+      const span = Math.max(36, Math.abs(pts.x2 - pts.x1) * 0.45);
+      const dir = pts.x2 >= pts.x1 ? 1 : -1;
+      dStr = `M ${pts.x1} ${pts.y1} C ${pts.x1 + span * dir} ${pts.y1}, ${pts.x2 - span * dir} ${pts.y2}, ${pts.x2} ${pts.y2}`;
+    }
+
+    const path = makeSvgElement("path");
+    path.setAttribute("d", dStr);
+    path.setAttribute("class", `edge-path ${cls}`);
+    path.setAttribute("marker-end", `url(#${markerId})`);
     svg.appendChild(path);
+
+    if (labelsLayer && pillText) {
+      const pill = el("div", `edge-pill mono ${pillTone}`, pillText);
+      const midX = (pts.x1 + pts.x2) / 2;
+      const midY = (pts.y1 + pts.y2) / 2 + labelBias;
+      if (pill.style) {
+        pill.style.left = `${midX}px`;
+        pill.style.top = `${midY}px`;
+      }
+      labelsLayer.appendChild(pill);
+    }
   };
 
-  (model.resource_pools || []).forEach((pool) => {
-    const poolEl = document.querySelector(`.resource-pool-card[data-resource-type="${pool.resource_type}"]`);
-    const isActive = state.highlightedPool === pool.resource_type;
-    (pool.assigned_nodes || []).forEach((nodeKey) => {
-      const nodeEl = nodeElMap.get(nodeKey);
-      if (isActive) {
-        drawPath(poolEl, nodeEl, "flow-connector-line active");
-      } else {
-        drawPath(poolEl, nodeEl, "flow-connector-line");
-      }
+  // 1. Process step transitions (from YAML next[].target)
+  (displayed.lanes || []).forEach((lane) => {
+    (lane.queues || []).forEach((q) => {
+      const fromKey = `${lane.process_id}.${q.node_id}`;
+      (q.next || []).forEach((edge, idx) => {
+        const toKey = `${lane.process_id}.${edge.target}`;
+        const targetEntry = queueByKey.get(toKey);
+        if (!targetEntry) return;
+        const targetQ = targetEntry.q;
+
+        const targetBlocked = Number(targetQ.blocked_count || 0) > 0;
+        let cls = "edge-idle";
+        let marker = "arrow-idle";
+        let tone = "idle";
+        let label = "0";
+
+        if (targetBlocked) {
+          cls = "edge-blocked";
+          marker = "arrow-blocked";
+          tone = "blocked";
+          label = `⛔ ${targetQ.blocked_count} blocked`;
+        } else if (displayed.isSimulatedView) {
+          const doneToday = Number(q.completed_today || 0);
+          const doneCum = Number(q.completed_cumulative || 0);
+          if (doneToday > 0 || doneCum > 0) {
+            cls = "edge-flow edge-animated";
+            marker = "arrow-flow";
+            tone = "flow";
+            label = doneToday > 0 ? `+${doneToday}/d · ${doneCum}` : `${doneCum} done`;
+          }
+        } else {
+          const passed = Number(q.passed_count || 0);
+          if (passed > 0) {
+            cls = "edge-flow edge-animated";
+            marker = "arrow-flow";
+            tone = "flow";
+            label = `${passed} passed`;
+          }
+        }
+
+        drawEdge(fromKey, toKey, cls, marker, label, tone, idx * 18);
+      });
     });
   });
 
-  const invEl = document.querySelector('.inventory-pool-card[data-pool-kind="inventory"]');
-  const invCls = state.highlightedInventory ? "flow-connector-line inventory-line active" : "flow-connector-line inventory-line";
-  (model.lanes || []).forEach((lane) => {
-    (lane.queues || []).forEach((q) => {
-      if (q.touches_inventory) {
-        drawPath(invEl, nodeElMap.get(`${lane.process_id}.${q.node_id}`), invCls);
-      }
-    });
+  // 2. Semantic inventory flow edges (P2P replenish -> Inventory -> O2C reserve & ship)
+  const receiveGoods = queueByKey.get("procure_to_pay.receive_goods")?.q;
+  const replenishRate =
+    displayed.isSimulatedView && Number(receiveGoods?.completed_today || 0) > 0
+      ? `↑ Replenish (+${receiveGoods.completed_today}/d)`
+      : "↑ Replenish Stock";
+  drawEdge(
+    "procure_to_pay.receive_goods",
+    "inventory_pool",
+    "edge-replenish edge-animated",
+    "arrow-replenish",
+    replenishRate,
+    "replenish",
+    0
+  );
+
+  const allocQ = queueByKey.get("order_to_cash.allocate_inventory")?.q;
+  const allocBlocked = Number(allocQ?.blocked_count || 0) > 0;
+  drawEdge(
+    "inventory_pool",
+    "order_to_cash.allocate_inventory",
+    allocBlocked ? "edge-consume edge-blocked" : "edge-consume",
+    allocBlocked ? "arrow-blocked" : "arrow-consume",
+    allocBlocked ? `⛔ Shortage (${allocQ.blocked_count})` : "🔒 Reserve / Gate",
+    allocBlocked ? "blocked" : "consume",
+    -10
+  );
+
+  drawEdge(
+    "inventory_pool",
+    "order_to_cash.ship_goods",
+    "edge-consume edge-animated",
+    "arrow-consume",
+    "↓ Deduct Stock",
+    "consume",
+    10
+  );
+}
+
+function initCanvasInteractions() {
+  const canvas = document.getElementById("ops-flow-canvas");
+  if (!canvas || typeof window?.addEventListener !== "function") return;
+
+  let mode = null; // "pan" | "drag"
+  let dragKey = null;
+  let dragEl = null;
+  let startX = 0;
+  let startY = 0;
+  let origX = 0;
+  let origY = 0;
+  let movedDist = 0;
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (e.target.closest?.(".ops-canvas-controls, .ops-canvas-legend, button, input, select, a")) {
+      return;
+    }
+    const nodeEl = e.target.closest?.("[data-node-key]");
+    if (nodeEl) {
+      mode = "drag";
+      dragKey = nodeEl.dataset.nodeKey;
+      dragEl = nodeEl;
+      const pos = state.canvas.positions[dragKey] || { x: 0, y: 0, w: CANVAS_NODE_W, h: CANVAS_NODE_H };
+      origX = pos.x;
+      origY = pos.y;
+      startX = e.clientX;
+      startY = e.clientY;
+      movedDist = 0;
+      nodeEl.classList?.add("dragging");
+      return;
+    }
+    mode = "pan";
+    origX = state.canvas.panX;
+    origY = state.canvas.panY;
+    startX = e.clientX;
+    startY = e.clientY;
+    canvas.classList?.add("panning");
   });
+
+  window.addEventListener("pointermove", (e) => {
+    if (!mode) return;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    movedDist = Math.max(movedDist, Math.hypot(dx, dy));
+    if (mode === "pan") {
+      state.canvas.panX = origX + dx;
+      state.canvas.panY = origY + dy;
+      applyCanvasTransform();
+    } else if (mode === "drag" && dragKey) {
+      const nextX = Math.round(origX + dx / state.canvas.zoom);
+      const nextY = Math.round(origY + dy / state.canvas.zoom);
+      const prev = state.canvas.positions[dragKey] || { w: CANVAS_NODE_W, h: CANVAS_NODE_H };
+      state.canvas.positions[dragKey] = { ...prev, x: nextX, y: nextY };
+      if (dragEl?.style) {
+        dragEl.style.left = `${nextX}px`;
+        dragEl.style.top = `${nextY}px`;
+      }
+      if (state.__lastDisplayedModel) {
+        renderCanvasEdges(state.__lastDisplayedModel);
+      }
+    }
+  });
+
+  window.addEventListener("pointerup", () => {
+    if (mode === "drag" && movedDist > 5) {
+      state.canvas.suppressClickUntil = Date.now() + 140;
+    }
+    dragEl?.classList?.remove("dragging");
+    canvas.classList?.remove("panning");
+    mode = null;
+    dragKey = null;
+    dragEl = null;
+  });
+
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect?.();
+      const anchorX = rect ? e.clientX - rect.left : null;
+      const anchorY = rect ? e.clientY - rect.top : null;
+      const factor = e.deltaY < 0 ? 1.09 : 0.92;
+      setCanvasZoom(state.canvas.zoom * factor, anchorX, anchorY);
+    },
+    { passive: false }
+  );
 }
 
 function setDrawerShell(kicker, title, subtitle) {
@@ -572,7 +1084,7 @@ function setDrawerShell(kicker, title, subtitle) {
 
 function closeInspectorDrawer() {
   state.selectedInspector = null;
-  state.highlightedPool = null;
+  state.highlightedRole = null;
   state.highlightedInventory = false;
   const drawer = document.getElementById("ops-inspector-drawer");
   const workspaceBody = document.querySelector(".ops-workspace-body");
@@ -582,28 +1094,46 @@ function closeInspectorDrawer() {
 }
 
 function openNodeDrawer(processId, nodeId) {
-  const found = findLaneAndQueue(processId, nodeId);
+  const displayed = buildDisplayedModel() || state.operationModel;
+  const found = findLaneAndQueue(processId, nodeId, displayed);
   if (!found) return;
   const { lane, queue } = found;
   state.selectedInspector = { kind: "node", processId, nodeId };
-  state.highlightedPool = queue.resource_type || null;
+  state.highlightedRole = queue.resource_type || null;
   state.highlightedInventory = Boolean(queue.touches_inventory);
+
+  const staffText = queue.resource_type
+    ? displayed.isSimulatedView
+      ? `${humanize(queue.resource_type)} (${queue.busy_units ?? 0}/${queue.capacity_units} busy)`
+      : `${humanize(queue.resource_type)} (${queue.staged_capacity_units ?? queue.capacity_units} staff)`
+    : "Automated / Wait";
 
   const body = setDrawerShell(
     `${lane.label} · ${queue.node_id}`,
     queue.label,
-    `${WORKLOAD_LABELS[queue.workload_status] || queue.workload_status} · ${queue.resource_type ? humanize(queue.resource_type) : "Automated / Wait"}`
+    `${WORKLOAD_LABELS[queue.workload_status] || queue.workload_status} · ${staffText}`
   );
   if (!body) return;
 
   const stats = el("div", "drawer-stat-grid");
-  const drainStr = queue.estimated_drain_hours != null ? `${formatNumber(queue.estimated_drain_hours, 2)}h` : queue.duration_label;
-  [
-    ["Queued orders", formatNumber(queue.queue_depth)],
-    ["Blocked", formatNumber(queue.blocked_count || 0)],
-    ["Passed / Completed", `${formatNumber(queue.passed_count)} / ${formatNumber(queue.completed_count)}`],
-    ["Estimated drain", drainStr],
-  ].forEach(([label, value]) => {
+  const drainStr =
+    queue.estimated_drain_hours != null
+      ? `${formatNumber(queue.estimated_drain_hours, 2)}h`
+      : queue.duration_label;
+  const statItems = displayed.isSimulatedView
+    ? [
+        ["Simulated queue", `${formatNumber(queue.queue_depth)} (Day ${displayed.simDay})`],
+        ["Blocked", formatNumber(queue.blocked_count || 0)],
+        ["Completed (today / total)", `${formatNumber(queue.completed_today || 0)} / ${formatNumber(queue.completed_cumulative || 0)}`],
+        ["Estimated drain", drainStr],
+      ]
+    : [
+        ["Queued orders", formatNumber(queue.queue_depth)],
+        ["Blocked", formatNumber(queue.blocked_count || 0)],
+        ["Passed / Completed", `${formatNumber(queue.passed_count)} / ${formatNumber(queue.completed_count)}`],
+        ["Estimated drain", drainStr],
+      ];
+  statItems.forEach(([label, value]) => {
     const box = el("div", "drawer-stat");
     box.appendChild(el("small", null, label));
     box.appendChild(el("strong", "mono", value));
@@ -612,25 +1142,36 @@ function openNodeDrawer(processId, nodeId) {
   body.appendChild(stats);
 
   if (state.opsMode === "whatif") {
+    if (queue.resource_type) {
+      body.appendChild(buildNodeStaffingForm(queue, displayed));
+    }
     if (queue.node_id === "receive_order") {
       body.appendChild(buildOrderArrivalForm());
     } else if (queue.node_id === "wait_for_supplier_delivery") {
       body.appendChild(buildSupplierDelayForm());
     }
-    if (queue.duration_kind === "fixed" || queue.duration_kind === "parameter") {
+    if (queue.duration_kind === "fixed") {
       body.appendChild(buildStepDurationForm(lane, queue));
+    } else if (queue.duration_kind === "parameter") {
+      body.appendChild(buildProcessParameterForm(lane, queue));
     }
   }
 
   const orders = (state.operationModel?.objects || []).filter(
     (o) => o.process_id === lane.process_id && o.current_node_id === queue.node_id
   );
-  body.appendChild(el("h4", null, `Orders at this node (${orders.length})`));
+  const ordersHeading = displayed.isSimulatedView
+    ? `Initial snapshot orders at this step (${orders.length})`
+    : `Orders at this node (${orders.length})`;
+  body.appendChild(el("h4", null, ordersHeading));
 
   if (orders.length) {
     const list = el("div", "drawer-order-list");
     orders.slice(0, 60).forEach((obj) => {
-      const card = el("div", `drawer-order-item ${obj.object_number === state.tracedObjectNumber ? "traced" : ""}`.trim());
+      const card = el(
+        "div",
+        `drawer-order-item ${obj.object_number === state.tracedObjectNumber ? "traced" : ""}`.trim()
+      );
       const head = el("div", "drawer-order-head");
       head.appendChild(el("span", "mono", obj.object_number));
       head.appendChild(el("span", `status-pill ${statusPillTone(obj.status)}`, humanize(obj.status)));
@@ -687,76 +1228,47 @@ function openNodeDrawer(processId, nodeId) {
   renderOperationsMap();
 }
 
-function openPoolDrawer(resourceType) {
-  const pool = (state.operationModel?.resource_pools || []).find((p) => p.resource_type === resourceType);
-  if (!pool) return;
-  state.selectedInspector = { kind: "pool", resourceType };
-  const effCap = getEffectivePoolCapacity(pool);
-  const body = setDrawerShell(
-    "SHARED RESOURCE POOL",
-    humanize(resourceType),
-    `Capacity: ${effCap} staff · Serves ${(pool.assigned_nodes || []).length} process steps`
-  );
-  if (!body) return;
+function buildNodeStaffingForm(queue, displayed) {
+  const resourceType = queue.resource_type;
+  const effCap = getEffectiveRoleCapacity(resourceType, queue.capacity_units);
+  const box = el("div", "drawer-inline-form");
+  box.appendChild(el("h4", null, `Staffing · ${humanize(resourceType)}`));
 
-  const stats = el("div", "drawer-stat-grid");
-  [
-    ["Base capacity", formatNumber(pool.capacity_units)],
-    ["Queued objects", formatNumber(pool.queued_objects)],
-    ["Queued work", `${formatNumber(pool.queued_work_hours, 1)}h`],
-    ["Estimated drain", pool.estimated_drain_hours != null ? `${formatNumber(pool.estimated_drain_hours, 1)}h` : "—"],
-  ].forEach(([label, value]) => {
-    const box = el("div", "drawer-stat");
-    box.appendChild(el("small", null, label));
-    box.appendChild(el("strong", "mono", value));
-    stats.appendChild(box);
+  const siblings = [];
+  (displayed.lanes || []).forEach((l) => {
+    (l.queues || []).forEach((q) => {
+      if (q.resource_type === resourceType) siblings.push(q.label);
+    });
   });
-  body.appendChild(stats);
 
-  if (state.opsMode === "whatif") {
-    const form = el("div", "drawer-inline-form");
-    form.appendChild(el("h4", null, "What-if Staffing Adjustment"));
-    const row = el("div", "drawer-inline-row");
-    const minus = el("button", null, "−1 Staff");
-    minus.type = "button";
-    minus.disabled = effCap <= 1;
-    minus.addEventListener("click", () => adjustPoolCapacity(resourceType, -1));
-    const plus = el("button", null, "+1 Staff");
-    plus.type = "button";
-    plus.addEventListener("click", () => adjustPoolCapacity(resourceType, 1));
-    row.appendChild(minus);
-    row.appendChild(plus);
-    row.appendChild(el("span", "mono", `Current: ${effCap}`));
-    form.appendChild(row);
-    body.appendChild(form);
+  const row = el("div", "drawer-inline-row");
+  const minus = el("button", null, "−1 Staff");
+  minus.type = "button";
+  minus.disabled = effCap <= 1;
+  minus.addEventListener("click", () => adjustPoolCapacity(resourceType, -1));
+  const plus = el("button", null, "+1 Staff");
+  plus.type = "button";
+  plus.addEventListener("click", () => adjustPoolCapacity(resourceType, 1));
+  row.appendChild(minus);
+  row.appendChild(plus);
+  row.appendChild(el("span", "mono", `Current: ${effCap}`));
+  box.appendChild(row);
+  if (siblings.length > 1) {
+    box.appendChild(el("small", "muted", `Shared across: ${siblings.join(", ")}`));
   }
-
-  body.appendChild(el("h4", null, "Assigned Process Nodes"));
-  const list = el("div", "drawer-order-list");
-  (pool.assigned_nodes || []).forEach((nodeKey) => {
-    const [pid, nid] = nodeKey.split(".");
-    const found = findLaneAndQueue(pid, nid);
-    const btn = el("button", "drawer-order-item");
-    btn.type = "button";
-    btn.appendChild(el("strong", null, found ? `${found.lane.label}: ${found.queue.label}` : nodeKey));
-    if (found) {
-      btn.appendChild(
-        el("span", "mono muted", `${formatNumber(found.queue.queue_depth)} queued · ${found.queue.workload_status}`)
-      );
-    }
-    btn.addEventListener("click", () => openNodeDrawer(pid, nid));
-    list.appendChild(btn);
-  });
-  body.appendChild(list);
+  return box;
 }
 
 function openInventoryDrawer() {
-  const model = state.operationModel;
-  if (!model) return;
+  const displayed = buildDisplayedModel() || state.operationModel;
+  if (!displayed) return;
   state.selectedInspector = { kind: "inventory" };
-  const items = [...(model.inventory_pool || [])].sort((a, b) => Number(a.net_after_queue) - Number(b.net_after_queue));
-  const shortageCount = items.filter((i) => i.status === "shortage").length;
-  const lowCount = items.filter((i) => i.status === "low").length;
+  const items = [...(displayed.inventory_pool || [])].sort(
+    (a, b) => Number(a.net_after_queue) - Number(b.net_after_queue)
+  );
+  const simInv = displayed.simulated_inventory;
+  const shortageCount = simInv ? simInv.shortage : items.filter((i) => i.status === "shortage").length;
+  const lowCount = simInv ? simInv.low : items.filter((i) => i.status === "low").length;
 
   const body = setDrawerShell(
     "SHARED INVENTORY POOL",
@@ -764,6 +1276,16 @@ function openInventoryDrawer() {
     `${items.length} SKUs · ${shortageCount} shortage · ${lowCount} low`
   );
   if (!body) return;
+
+  if (simInv) {
+    body.appendChild(
+      el(
+        "div",
+        "drawer-blocking-reason",
+        `Simulated Day ${displayed.simDay}: ${simInv.shortage} shortage · ${simInv.low} low · ${simInv.healthy} healthy · Total on hand ${formatNumber(simInv.total_on_hand)} units`
+      )
+    );
+  }
 
   const list = el("div", "drawer-order-list");
   items.forEach((item) => {
@@ -924,9 +1446,65 @@ function buildStepDurationForm(lane, queue) {
       hours,
       label: `${queue.label} ${formatNumber(hours, 2)}h${day ? ` · Day ${day}` : ""}`,
     });
+    renderOperationsMap();
   });
   row.appendChild(hoursInput);
   row.appendChild(el("span", "muted", `h per order (now ${queue.duration_label || "—"}) from day`));
+  row.appendChild(dayInput);
+  row.appendChild(btn);
+  box.appendChild(row);
+  return box;
+}
+
+/**
+ * What-if: override a YAML process parameter (e.g. customer_payment_delay_hours or supplier_payment_terms_hours).
+ */
+function buildProcessParameterForm(lane, queue) {
+  const paramName = getParameterNameForQueue(lane.process_id, queue);
+  if (!paramName) return buildStepDurationForm(lane, queue);
+  const leverParam = (state.simulationLevers?.process_parameters || []).find(
+    (p) => p.process_id === lane.process_id && p.parameter === paramName
+  );
+  const currentVal = Number(queue.staged_duration_hours ?? leverParam?.current_value ?? 168);
+
+  const box = el("div", "drawer-inline-form");
+  box.appendChild(el("h4", null, `Parameter · ${humanize(paramName)}`));
+  const row = el("div", "drawer-inline-row");
+  const valInput = document.createElement("input");
+  valInput.type = "number";
+  valInput.step = "1";
+  valInput.min = "1";
+  valInput.value = String(currentVal);
+  valInput.style.width = "82px";
+  valInput.setAttribute("aria-label", `${humanize(paramName)} hours`);
+  const dayInput = document.createElement("input");
+  dayInput.type = "number";
+  dayInput.step = "1";
+  dayInput.min = "0";
+  dayInput.value = "0";
+  dayInput.style.width = "56px";
+  dayInput.setAttribute("aria-label", "From day");
+  const btn = el("button", null, "Apply");
+  btn.type = "button";
+  btn.addEventListener("click", () => {
+    const val = Number(valInput.value);
+    const day = Math.max(0, Number(dayInput.value) || 0);
+    if (!(val > 0)) return;
+    state.whatif.changes = state.whatif.changes.filter(
+      (c) => !(c.event_type === "process_parameter_changed" && c.process_id === lane.process_id && c.parameter === paramName)
+    );
+    addWhatIfChange({
+      event_type: "process_parameter_changed",
+      effective_day: day,
+      process_id: lane.process_id,
+      parameter: paramName,
+      value: val,
+      label: `${humanize(paramName)} = ${formatNumber(val, 0)}h${day ? ` · Day ${day}` : ""}`,
+    });
+    renderOperationsMap();
+  });
+  row.appendChild(valInput);
+  row.appendChild(el("span", "muted", `h (now ${formatNumber(currentVal, 0)}h) from day`));
   row.appendChild(dayInput);
   row.appendChild(btn);
   box.appendChild(row);
@@ -1021,17 +1599,6 @@ function statusPillTone(value) {
   if (["out_of_stock", "rejected", "error"].includes(val)) return "tone-bad";
   if (["paid", "shipped", "received", "healthy", "source", "approved", "invoiced"].includes(val)) return "tone-good";
   return "tone-neutral";
-}
-
-function setBiView(view) {
-  state.biView = view;
-  const charts = document.getElementById("bi-charts-section");
-  const explorer = document.getElementById("data-explorer-panel");
-  if (charts) charts.hidden = view === "tables";
-  if (explorer) explorer.hidden = view === "charts";
-  document.querySelectorAll("[data-bi-view]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.biView === view);
-  });
 }
 
 function renderUploadGuide() {
@@ -1155,28 +1722,6 @@ function renderActiveDataTable() {
   Object.entries(table.origins || {}).forEach(([origin, count]) => {
     originsEl.appendChild(el("span", `status-pill ${statusPillTone(origin)}`, `${origin}: ${formatNumber(count)}`));
   });
-
-  const kpisEl = document.getElementById("data-table-kpis");
-  kpisEl.innerHTML = "";
-  (table.kpis || []).forEach((kpi) => {
-    const card = el("div", `module-stat ${kpi.tone || ""}`.trim());
-    const val = kpi.format === "sgd"
-      ? formatSgd(kpi.value)
-      : kpi.format === "number"
-        ? formatNumber(kpi.value)
-        : String(kpi.value);
-    card.appendChild(el("strong", null, val));
-    card.appendChild(el("span", null, kpi.label));
-    kpisEl.appendChild(card);
-  });
-
-  const bd = table.breakdown || { title: "Breakdown", format: "number", items: [] };
-  document.getElementById("data-table-chart-title").textContent = bd.title;
-  renderValueBars(
-    "data-table-chart",
-    (bd.items || []).map((item) => [humanize(item.label), item.value, item.tone || ""]),
-    bd.format === "sgd" ? formatSgd : (v) => formatNumber(v)
-  );
 
   // Populate filter dropdown options
   const filterSelect = document.getElementById("data-table-filter");
@@ -1337,14 +1882,16 @@ function exportActiveTableCsv() {
 }
 
 async function loadReference() {
-  const [processes, snapshot, tables, schemas, opModel] = await Promise.all([
+  const [processes, snapshot, tables, schemas, opModel, levers] = await Promise.all([
     api("/api/processes"),
     api("/api/snapshot"),
     api("/api/v1/data/tables"),
     api("/api/v1/data/schemas"),
     api("/api/v1/operation-model"),
+    api("/api/v1/simulation/levers").catch(() => null),
   ]);
   state.dataSchemas = schemas;
+  state.simulationLevers = levers;
   state.snapshotMeta = {
     snapshot_id: snapshot.manifest.snapshot_id,
     as_of_time: snapshot.manifest.as_of_time,
@@ -1388,6 +1935,7 @@ function setOperationsMode(mode) {
   const kpiStrip = document.getElementById("whatif-kpi-strip");
   const zeroNotice = document.getElementById("whatif-zero-impact");
   const playBar = document.getElementById("ops-playback-bar");
+  const viewToggle = document.getElementById("whatif-view-toggle");
 
   if (bar) bar.hidden = !isWhatIf;
   if (!isWhatIf) {
@@ -1395,19 +1943,34 @@ function setOperationsMode(mode) {
     if (kpiStrip) kpiStrip.hidden = true;
     if (zeroNotice) zeroNotice.hidden = true;
     if (playBar) playBar.hidden = true;
+    if (viewToggle) viewToggle.hidden = true;
   } else {
     renderWhatIfChangeChips();
     if (state.whatif.compareResult) {
       if (kpiStrip) kpiStrip.hidden = false;
       if (playBar) playBar.hidden = false;
+      if (viewToggle) viewToggle.hidden = false;
     }
   }
 
   renderOperationsMap();
   if (state.selectedInspector?.kind === "node") {
     openNodeDrawer(state.selectedInspector.processId, state.selectedInspector.nodeId);
-  } else if (state.selectedInspector?.kind === "pool") {
-    openPoolDrawer(state.selectedInspector.resourceType);
+  } else if (state.selectedInspector?.kind === "inventory") {
+    openInventoryDrawer();
+  }
+}
+
+function setWhatIfViewSide(side) {
+  state.whatif.viewSide = side === "baseline" ? "baseline" : "alternative";
+  document.querySelectorAll("[data-sim-view]").forEach((btn) => {
+    const active = btn.dataset.simView === state.whatif.viewSide;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  renderOperationsMap();
+  if (state.selectedInspector?.kind === "node") {
+    openNodeDrawer(state.selectedInspector.processId, state.selectedInspector.nodeId);
   } else if (state.selectedInspector?.kind === "inventory") {
     openInventoryDrawer();
   }
@@ -1443,8 +2006,8 @@ function adjustPoolCapacity(resourceType, delta) {
 
   renderWhatIfChangeChips();
   renderOperationsMap();
-  if (state.selectedInspector?.kind === "pool" && state.selectedInspector.resourceType === resourceType) {
-    openPoolDrawer(resourceType);
+  if (state.selectedInspector?.kind === "node") {
+    openNodeDrawer(state.selectedInspector.processId, state.selectedInspector.nodeId);
   }
 }
 
@@ -1459,20 +2022,22 @@ function addWhatIfChange(change) {
     effective_day: Number(change.effective_day || 0),
   });
   renderWhatIfChangeChips();
+  renderOperationsMap();
 }
 
 function removeWhatIfChange(id) {
   state.whatif.changes = state.whatif.changes.filter((c) => c.id !== id);
   renderWhatIfChangeChips();
   renderOperationsMap();
-  if (state.selectedInspector?.kind === "pool") {
-    openPoolDrawer(state.selectedInspector.resourceType);
+  if (state.selectedInspector?.kind === "node") {
+    openNodeDrawer(state.selectedInspector.processId, state.selectedInspector.nodeId);
   }
 }
 
 function resetWhatIf() {
   stopPlayback();
   state.whatif.changes = [];
+  state.whatif.viewSide = "alternative";
   state.whatif.baselineSessionId = null;
   state.whatif.altSessionId = null;
   state.whatif.compareResult = null;
@@ -1483,6 +2048,7 @@ function resetWhatIf() {
   const kpiStrip = document.getElementById("whatif-kpi-strip");
   const zeroNotice = document.getElementById("whatif-zero-impact");
   const playBar = document.getElementById("ops-playback-bar");
+  const viewToggle = document.getElementById("whatif-view-toggle");
   const auditDrawer = document.getElementById("ops-audit-drawer");
   if (kpiStrip) {
     kpiStrip.innerHTML = "";
@@ -1493,6 +2059,7 @@ function resetWhatIf() {
     zeroNotice.hidden = true;
   }
   if (playBar) playBar.hidden = true;
+  if (viewToggle) viewToggle.hidden = true;
   if (auditDrawer) auditDrawer.open = false;
   ["audit-evidence", "trace-table", "accounting-table"].forEach((id) => {
     const node = document.getElementById(id);
@@ -1618,7 +2185,16 @@ async function runWhatIfComparison() {
     state.whatif.baselineSessionId = baseline.simulation_session_id;
     state.whatif.altSessionId = alt.simulation_session_id;
     state.whatif.compareResult = compareResult;
+    state.whatif.viewSide = "alternative";
     state.whatif.auditLoadedRunId = null;
+
+    const viewToggle = document.getElementById("whatif-view-toggle");
+    if (viewToggle) viewToggle.hidden = false;
+    document.querySelectorAll("[data-sim-view]").forEach((btn) => {
+      const active = btn.dataset.simView === "alternative";
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
 
     const auditDrawer = document.getElementById("ops-audit-drawer");
     if (auditDrawer) auditDrawer.open = false;
@@ -1630,6 +2206,11 @@ async function runWhatIfComparison() {
 
     renderWhatIfKpis(compareResult, horizonDays);
     setupPlayback(compareResult, horizonDays);
+    if (state.selectedInspector?.kind === "node") {
+      openNodeDrawer(state.selectedInspector.processId, state.selectedInspector.nodeId);
+    } else if (state.selectedInspector?.kind === "inventory") {
+      openInventoryDrawer();
+    }
   } finally {
     if (runBtn) runBtn.disabled = false;
   }
@@ -1742,6 +2323,11 @@ function applyPlaybackFrame(dayIndex) {
   const clock = document.getElementById("clock");
   if (clock) clock.textContent = `Day ${bounded} / ${maxDay}`;
   renderOperationsMap();
+  if (state.selectedInspector?.kind === "node") {
+    openNodeDrawer(state.selectedInspector.processId, state.selectedInspector.nodeId);
+  } else if (state.selectedInspector?.kind === "inventory") {
+    openInventoryDrawer();
+  }
 }
 
 function stepPlayback() {
@@ -1865,99 +2451,372 @@ function humanize(value) {
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-function renderModuleStats(containerId, entries) {
-  const container = document.getElementById(containerId);
-  container.classList.remove("loading-block");
+// ---- Data & BI: key metrics and trend charts --------------------------------
+
+// Chart series colours (KPMG brand family; validated for colour-blind separation).
+const BI_COLORS = {
+  revenue: "#1e49e2",
+  gross_profit: "#00b8f5",
+  fulfilled: "#1e49e2",
+  in_progress: "#00b8f5",
+  backlog: "#7213ea",
+};
+
+const BI_CHART_HEIGHT = 250;
+const BI_PAD = { left: 56, right: 18, top: 14, bottom: 30 };
+
+function formatCompactSgd(value) {
+  const compact = new Intl.NumberFormat("en-SG", { notation: "compact", maximumFractionDigits: 1 });
+  return `$${compact.format(Number(value))}`;
+}
+
+function parseIsoDay(iso) {
+  const [y, m, d] = String(iso).slice(0, 10).split("-").map(Number);
+  return new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+}
+
+function formatPeriodLabel(iso, granularity) {
+  const options =
+    granularity === "month"
+      ? { month: "short", year: "numeric", timeZone: "UTC" }
+      : { day: "numeric", month: "short", timeZone: "UTC" };
+  const label = new Intl.DateTimeFormat("en-SG", options).format(parseIsoDay(iso));
+  return granularity === "week" ? `Wk of ${label}` : label;
+}
+
+/** Top of a 4-gridline axis whose steps are round numbers (whole numbers for counts). */
+function niceCeiling(value, integer = false) {
+  if (!(value > 0)) return 4;
+  const raw = value / 4;
+  const exponent = 10 ** Math.floor(Math.log10(raw));
+  const fraction = raw / exponent;
+  let step = (fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 2.5 ? 2.5 : fraction <= 5 ? 5 : 10) * exponent;
+  if (integer) step = Math.max(1, Math.ceil(step));
+  return step * 4;
+}
+
+function svgNode(tag, attrs = {}, text) {
+  const node = makeSvgElement(tag);
+  Object.entries(attrs).forEach(([key, value]) => node.setAttribute?.(key, String(value)));
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function renderBiLegend(containerId, series) {
+  const legend = document.getElementById(containerId);
+  if (!legend) return;
+  legend.innerHTML = "";
+  series.forEach((s) => {
+    const item = el("span", "bi-legend-item");
+    const swatch = el("i", `bi-legend-swatch ${s.kind || ""}`.trim());
+    if (swatch.style) swatch.style.background = s.color;
+    item.appendChild(swatch);
+    item.appendChild(el("span", null, s.name));
+    legend.appendChild(item);
+  });
+}
+
+/** Shared frame: SVG sized to the container, y grid + labels, x labels, and a tooltip node. */
+function biChartFrame(container, labels, yMax, yFormat) {
   container.innerHTML = "";
-  entries.forEach(([label, value, tone = ""]) => {
-    const card = el("div", `module-stat ${tone}`.trim());
-    card.appendChild(el("strong", null, String(value)));
-    card.appendChild(el("span", null, label));
+  const width = Math.max(320, Number(container.clientWidth) || 640);
+  const height = BI_CHART_HEIGHT;
+  const plotW = width - BI_PAD.left - BI_PAD.right;
+  const plotH = height - BI_PAD.top - BI_PAD.bottom;
+  const svg = svgNode("svg", { width, height, viewBox: `0 0 ${width} ${height}`, class: "bi-svg" });
+  const y = (value) => BI_PAD.top + plotH - (Number(value) / yMax) * plotH;
+
+  for (let i = 0; i <= 4; i++) {
+    const value = (yMax / 4) * i;
+    const yy = y(value);
+    svg.appendChild(svgNode("line", { x1: BI_PAD.left, x2: width - BI_PAD.right, y1: yy, y2: yy, class: i === 0 ? "bi-axis" : "bi-gridline" }));
+    svg.appendChild(svgNode("text", { x: BI_PAD.left - 8, y: yy + 4, "text-anchor": "end", class: "bi-tick" }, yFormat(value)));
+  }
+
+  const tooltip = el("div", "bi-tooltip");
+  tooltip.hidden = true;
+  container.appendChild(svg);
+  container.appendChild(tooltip);
+  return { svg, tooltip, width, height, plotW, plotH, y };
+}
+
+function drawXLabels(frame, labels, xOf) {
+  const every = Math.max(1, Math.ceil(labels.length / Math.max(1, Math.floor(frame.plotW / 74))));
+  labels.forEach((label, i) => {
+    if (i % every !== 0 && i !== labels.length - 1) return;
+    if (i !== labels.length - 1 && labels.length - 1 - i < every && i % every === 0 && i !== 0) return;
+    frame.svg.appendChild(
+      svgNode("text", { x: xOf(i), y: frame.height - 8, "text-anchor": "middle", class: "bi-tick" }, label)
+    );
+  });
+}
+
+function showBiTooltip(frame, x, title, rows) {
+  const tip = frame.tooltip;
+  tip.innerHTML = "";
+  tip.appendChild(el("b", null, title));
+  rows.forEach(([color, name, value]) => {
+    const row = el("div", "bi-tooltip-row");
+    const swatch = el("i", "bi-legend-swatch");
+    if (swatch.style && color) swatch.style.background = color;
+    if (color) row.appendChild(swatch);
+    row.appendChild(el("span", null, name));
+    row.appendChild(el("strong", null, value));
+    tip.appendChild(row);
+  });
+  tip.hidden = false;
+  if (tip.style) {
+    const left = Math.min(Math.max(x + 12, 0), frame.width - 190);
+    tip.style.left = `${x > frame.width - 200 ? x - 200 : left}px`;
+    tip.style.top = `${BI_PAD.top}px`;
+  }
+}
+
+/** Multi-series line chart on one SGD axis, with a crosshair tooltip. */
+function renderBiLineChart(containerId, labels, series, valueFormat) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  const all = series.flatMap((s) => s.values.map(Number));
+  if (!labels.length || all.every((v) => v === 0)) {
+    container.innerHTML = "";
+    container.appendChild(el("p", "bi-empty", "No orders in this period."));
+    return;
+  }
+  const yMax = niceCeiling(Math.max(...all));
+  const frame = biChartFrame(container, labels, yMax, formatCompactSgd);
+  const n = labels.length;
+  const xOf = (i) => BI_PAD.left + (n === 1 ? frame.plotW / 2 : (i / (n - 1)) * frame.plotW);
+  drawXLabels(frame, labels, xOf);
+
+  series.forEach((s) => {
+    const d = s.values.map((v, i) => `${i ? "L" : "M"} ${xOf(i).toFixed(1)} ${frame.y(v).toFixed(1)}`).join(" ");
+    frame.svg.appendChild(svgNode("path", { d, class: "bi-line", stroke: s.color }));
+  });
+
+  const cursor = svgNode("line", { y1: BI_PAD.top, y2: BI_PAD.top + frame.plotH, class: "bi-crosshair", visibility: "hidden" });
+  frame.svg.appendChild(cursor);
+  const dots = series.map((s) => {
+    const dot = svgNode("circle", { r: 4.5, class: "bi-dot", fill: s.color, visibility: "hidden" });
+    frame.svg.appendChild(dot);
+    return dot;
+  });
+  const hit = svgNode("rect", { x: BI_PAD.left, y: BI_PAD.top, width: frame.plotW, height: frame.plotH, class: "bi-hit" });
+  frame.svg.appendChild(hit);
+  hit.addEventListener?.("pointermove", (event) => {
+    const rect = frame.svg.getBoundingClientRect?.();
+    const px = rect ? event.clientX - rect.left : 0;
+    const i = n === 1 ? 0 : Math.max(0, Math.min(n - 1, Math.round(((px - BI_PAD.left) / frame.plotW) * (n - 1))));
+    const x = xOf(i);
+    cursor.setAttribute("x1", x);
+    cursor.setAttribute("x2", x);
+    cursor.setAttribute("visibility", "visible");
+    series.forEach((s, k) => {
+      dots[k].setAttribute("cx", x);
+      dots[k].setAttribute("cy", frame.y(s.values[i]));
+      dots[k].setAttribute("visibility", "visible");
+    });
+    showBiTooltip(frame, x, labels[i], series.map((s) => [s.color, s.name, valueFormat(s.values[i])]));
+  });
+  hit.addEventListener?.("pointerleave", () => {
+    cursor.setAttribute("visibility", "hidden");
+    dots.forEach((dot) => dot.setAttribute("visibility", "hidden"));
+    frame.tooltip.hidden = true;
+  });
+}
+
+/** Stacked columns (one column per period) with a 2px surface gap between segments. */
+function renderBiStackedColumns(containerId, labels, series) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  const totals = labels.map((_, i) => series.reduce((sum, s) => sum + Number(s.values[i] || 0), 0));
+  if (!labels.length || totals.every((t) => t === 0)) {
+    container.innerHTML = "";
+    container.appendChild(el("p", "bi-empty", "No orders in this period."));
+    return;
+  }
+  const yMax = niceCeiling(Math.max(...totals), true);
+  const frame = biChartFrame(container, labels, yMax, (v) => formatNumber(v));
+  const band = frame.plotW / labels.length;
+  const barW = Math.max(4, Math.min(30, band * 0.64));
+  const xOf = (i) => BI_PAD.left + band * i + band / 2;
+  drawXLabels(frame, labels, xOf);
+
+  labels.forEach((label, i) => {
+    let base = 0;
+    series.forEach((s) => {
+      const value = Number(s.values[i] || 0);
+      if (!value) return;
+      const yTop = frame.y(base + value);
+      const h = frame.y(base) - yTop;
+      frame.svg.appendChild(
+        svgNode("rect", {
+          x: xOf(i) - barW / 2,
+          y: yTop,
+          width: barW,
+          height: Math.max(1, h - (base > 0 ? 2 : 0)),
+          rx: 2,
+          fill: s.color,
+          class: "bi-bar",
+        })
+      );
+      base += value;
+    });
+    const hit = svgNode("rect", { x: xOf(i) - band / 2, y: BI_PAD.top, width: band, height: frame.plotH, class: "bi-hit" });
+    hit.addEventListener?.("pointerenter", () => {
+      showBiTooltip(frame, xOf(i), label, [
+        ...series.map((s) => [s.color, s.name, formatNumber(s.values[i] || 0)]),
+        [null, "Total", formatNumber(totals[i])],
+      ]);
+    });
+    hit.addEventListener?.("pointerleave", () => {
+      frame.tooltip.hidden = true;
+    });
+    frame.svg.appendChild(hit);
+  });
+}
+
+function renderTopSkuBars(containerId, rows) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  container.innerHTML = "";
+  if (!rows.length) {
+    container.appendChild(el("p", "bi-empty", "No sales in this period."));
+    return;
+  }
+  const maximum = Math.max(...rows.map((r) => Number(r.revenue)), 1);
+  rows.forEach((row) => {
+    const item = el("div", "bi-sku-row");
+    item.title = `${row.sku} · ${row.name}\nSales ${formatSgd(row.revenue)} · gross profit ${formatSgd(row.gross_profit)} · ${formatNumber(row.units)} units`;
+    const copy = el("div", "bi-sku-copy");
+    const name = el("span", "bi-sku-name");
+    name.appendChild(el("b", "mono", row.sku));
+    name.appendChild(el("small", null, row.name));
+    copy.appendChild(name);
+    const margin = row.gross_margin === null || row.gross_margin === undefined ? "—" : formatPercent(row.gross_margin);
+    copy.appendChild(el("span", "bi-sku-value mono", `${formatSgd(row.revenue)} · ${margin}`));
+    item.appendChild(copy);
+    const track = el("div", "bi-sku-track");
+    const fill = el("div", "bi-sku-fill");
+    if (fill.style) fill.style.width = `${Math.max(3, (Number(row.revenue) / maximum) * 100)}%`;
+    track.appendChild(fill);
+    item.appendChild(track);
+    container.appendChild(item);
+  });
+}
+
+function renderBiKpis(payload) {
+  const container = document.getElementById("overview-kpis");
+  if (!container) return;
+  container.classList?.remove("loading-block");
+  container.innerHTML = "";
+  const k = payload.performance?.kpis || {};
+  const defs = payload.performance?.definitions || {};
+  const period = payload.performance?.period || {};
+  const sales = payload.sales || {};
+  const acct = payload.accounting || {};
+  const tiles = [
+    {
+      label: "Sales",
+      value: formatSgd(k.revenue || 0),
+      sub: `${formatNumber(sales.order_count || 0)} orders · ${formatNumber(period.days || 0)} days`,
+      hint: defs.revenue,
+    },
+    {
+      label: "Gross margin",
+      value: k.gross_margin === null || k.gross_margin === undefined ? "—" : formatPercent(k.gross_margin),
+      sub: `Gross profit ${formatSgd(k.gross_profit || 0)}`,
+      hint: defs.gross_margin,
+    },
+    {
+      label: "Inventory turnover",
+      value: k.inventory_turnover === null || k.inventory_turnover === undefined ? "—" : `${formatNumber(k.inventory_turnover, 2)}× / yr`,
+      sub:
+        k.days_inventory_on_hand === null || k.days_inventory_on_hand === undefined
+          ? `Stock ${formatSgd(k.inventory_value || 0)}`
+          : `≈ ${formatNumber(k.days_inventory_on_hand)} days on hand · stock ${formatCompactSgd(k.inventory_value || 0)}`,
+      hint: `${defs.inventory_turnover || ""} ${defs.days_inventory_on_hand || ""}`.trim(),
+    },
+    {
+      label: "Fulfilment rate",
+      value: formatPercent(sales.fulfilment_rate || 0),
+      sub: `${formatNumber(sales.fulfilled_order_count || 0)} of ${formatNumber(sales.order_count || 0)} shipped or paid`,
+      hint: "Share of sales orders that are shipped or paid.",
+    },
+    {
+      label: "Open backlog",
+      value: formatNumber(sales.backlog_count || 0),
+      sub: `${formatSgd(sales.backlog_value || 0)} · ${formatNumber(sales.overdue_orders || 0)} overdue`,
+      hint: "Sales orders waiting in backlog, and open orders past their due date.",
+      tone: Number(sales.overdue_orders || 0) > 0 ? "attention" : "",
+    },
+    {
+      label: "Cash",
+      value: formatSgd(acct.cash || 0),
+      sub: `Working capital ${formatSgd(acct.working_capital || 0)}`,
+      hint: "Opening balance of the imported dataset. Working capital = cash + receivables + inventory − payables.",
+    },
+  ];
+  tiles.forEach((tile) => {
+    const card = el("div", `bi-kpi ${tile.tone || ""}`.trim());
+    if (tile.hint) card.title = tile.hint;
+    card.appendChild(el("span", "bi-kpi-label", tile.label));
+    card.appendChild(el("strong", "bi-kpi-value", tile.value));
+    card.appendChild(el("small", "bi-kpi-sub", tile.sub));
     container.appendChild(card);
   });
 }
 
-function renderDistribution(containerId, rows, total) {
-  const container = document.getElementById(containerId);
-  container.innerHTML = "";
-  rows.forEach(([label, value, tone = ""]) => {
-    const row = el("div", "distribution-row");
-    const heading = el("div", "distribution-label");
-    heading.appendChild(el("span", null, humanize(label)));
-    heading.appendChild(el("b", null, String(value)));
-    row.appendChild(heading);
-    const track = el("div", "distribution-track");
-    const fill = el("div", `distribution-fill ${tone}`.trim());
-    fill.style.width = `${total ? Math.max(2, Number(value) / total * 100) : 0}%`;
-    track.appendChild(fill);
-    row.appendChild(track);
-    container.appendChild(row);
-  });
-}
+function renderBiCharts() {
+  const perf = state.overviewPayload?.performance;
+  if (!perf) return;
+  const granularity = perf.period?.granularity || "day";
+  const labels = (perf.trend || []).map((row) => formatPeriodLabel(row.period_start, granularity));
+  const per = { day: "per day", week: "per week", month: "per month" }[granularity];
 
-function renderValueBars(containerId, rows, formatter = (value) => String(value)) {
-  const container = document.getElementById(containerId);
-  container.innerHTML = "";
-  const maximum = Math.max(...rows.map(([, value]) => Math.abs(Number(value))), 1);
-  rows.forEach(([label, value, tone = ""]) => {
-    const row = el("div", "value-bar-row");
-    const copy = el("div", "value-bar-copy");
-    copy.appendChild(el("span", null, label));
-    copy.appendChild(el("b", null, formatter(value)));
-    row.appendChild(copy);
-    const track = el("div", "value-bar-track");
-    const fill = el("div", `value-bar-fill ${tone}`.trim());
-    fill.style.width = `${Math.max(4, Math.abs(Number(value)) / maximum * 100)}%`;
-    track.appendChild(fill);
-    row.appendChild(track);
-    container.appendChild(row);
-  });
+  const salesSeries = [
+    { name: "Sales", color: BI_COLORS.revenue, values: perf.trend.map((r) => Number(r.revenue)) },
+    { name: "Gross profit", color: BI_COLORS.gross_profit, values: perf.trend.map((r) => Number(r.gross_profit)) },
+  ];
+  const sales = document.getElementById("trend-sales-unit");
+  if (sales) sales.textContent = `SGD ${per}`;
+  renderBiLegend("trend-sales-legend", salesSeries.map((s) => ({ ...s, kind: "line" })));
+  renderBiLineChart("trend-sales", labels, salesSeries, (v) => formatSgd(v));
+
+  const orderSeries = [
+    { name: "Shipped or paid", color: BI_COLORS.fulfilled, values: perf.trend.map((r) => r.fulfilled) },
+    { name: "In progress", color: BI_COLORS.in_progress, values: perf.trend.map((r) => r.in_progress) },
+    { name: "Backlog", color: BI_COLORS.backlog, values: perf.trend.map((r) => r.backlog) },
+  ];
+  const orders = document.getElementById("trend-orders-unit");
+  if (orders) orders.textContent = `Orders ${per}`;
+  renderBiLegend("trend-orders-legend", orderSeries);
+  renderBiStackedColumns("trend-orders", labels, orderSeries);
+
+  renderTopSkuBars("top-skus", perf.top_skus || []);
 }
 
 /**
- * Render the Data & BI executive KPI cards and 4 summary charts from GET /api/overview.
+ * Render the Data & BI key metrics and trend charts from GET /api/overview.
  */
 function renderOverview(payload) {
-  // Step 1: Populate top headline KPIs from the consolidated snapshot summary.
-  const h = payload.headline;
-  renderModuleStats("overview-kpis", [
-    ["Current order value", formatSgd(h.current_order_value)],
-    ["Sales backlog", formatNumber(h.backlog_count), "attention"],
-    ["Reorder candidates", formatNumber(h.reorder_candidate_count), "attention"],
-    ["Cash balance", formatSgd(h.cash)],
-    ["Fulfilment rate", formatPercent(h.fulfilment_rate)],
-    ["Overdue orders", formatNumber(h.overdue_orders), "critical"],
-  ]);
+  state.overviewPayload = payload;
+  renderBiKpis(payload);
+  const period = payload.performance?.period;
+  const badge = document.getElementById("bi-period-badge");
+  if (badge && period) {
+    const fmt = new Intl.DateTimeFormat("en-SG", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+    badge.textContent = `${fmt.format(parseIsoDay(period.start))} – ${fmt.format(parseIsoDay(period.end))} · ${period.days} days`;
+  }
+  renderBiCharts();
+}
 
-  // Step 2: Render order pipeline and inventory risk distribution bars.
-  const c = payload.charts;
-  renderDistribution(
-    "overview-order-status",
-    Object.entries(c.order_status.counts),
-    c.order_status.total,
-  );
-  const riskOrder = ["critical", "high", "medium", "low"];
-  renderDistribution(
-    "overview-inventory-risk",
-    riskOrder
-      .filter((risk) => Object.hasOwn(c.inventory_risk.counts, risk))
-      .map((risk) => [risk, c.inventory_risk.counts[risk], risk]),
-    c.inventory_risk.total,
-  );
-
-  // Step 3: Render financial position and process workload value bars.
-  const f = c.financial_position;
-  renderValueBars("overview-financial-position", [
-    ["Cash", f.cash],
-    ["Receivables", f.accounts_receivable],
-    ["Payables", f.accounts_payable, "attention"],
-    ["Working capital", f.working_capital],
-  ], formatSgd);
-  renderValueBars(
-    "overview-process-workload",
-    Object.entries(c.process_workload).map(([label, value]) => [humanize(label), value]),
-    (value) => formatNumber(value),
-  );
+let biResizeTimer = null;
+function scheduleBiChartRedraw() {
+  if (biResizeTimer !== null) window.clearTimeout?.(biResizeTimer);
+  biResizeTimer = window.setTimeout?.(() => {
+    biResizeTimer = null;
+    renderBiCharts();
+  }, 120);
 }
 
 /**
@@ -2185,7 +3044,6 @@ function appendChat(role, text) {
  */
 function navigateToDataTable(tableId, searchQuery = "") {
   showFunctionPage("overview");
-  setBiView("tables");
   state.tableSearch = searchQuery || "";
   const searchInput = document.getElementById("data-table-search");
   if (searchInput) searchInput.value = state.tableSearch;
@@ -2739,15 +3597,45 @@ async function sendChat(event) {
   }
 }
 
+const SIDEBAR_AI_LABELS = {
+  connected: ["AI · connected", "Model reachable"],
+  degraded_fallback: ["AI · fallback model", "Primary model unavailable"],
+  unverified: ["AI · not yet tested", "Click to test the connection"],
+  error: ["AI · disconnected", "Click to retry"],
+  disabled: ["AI · not configured", "Set OPENAI_API_KEY in .env"],
+  checking: ["AI · checking…", "Model connection"],
+};
+
+/** Sidebar connection light: green connected, amber fallback/untested, red error/off. */
+function renderSidebarAiStatus(status, runtime = null) {
+  const box = document.getElementById("sidebar-ai-status");
+  if (!box) return;
+  const known = SIDEBAR_AI_LABELS[status] ? status : "error";
+  const [label, detail] = SIDEBAR_AI_LABELS[known];
+  if (box.dataset) box.dataset.health = known;
+  const labelEl = document.getElementById("sidebar-ai-label");
+  const detailEl = document.getElementById("sidebar-ai-detail");
+  if (labelEl) labelEl.textContent = label;
+  if (detailEl) {
+    const model = runtime?.model;
+    detailEl.textContent = known === "connected" && model ? model : detail;
+  }
+  const error = runtime?.health?.error;
+  box.title = error ? `${label} — ${error}` : `${label}. Click to test the connection.`;
+  box.setAttribute?.("aria-label", label);
+}
+
 async function refreshAssistantStatus(verify = false) {
   const badge = document.getElementById("assistant-badge");
   const pill = document.querySelector(".assistant-status");
   if (verify && badge) badge.textContent = "Testing connection…";
+  if (verify) renderSidebarAiStatus("checking");
   try {
     const runtime = await api(`/api/assistant/status${verify ? "?verify=true" : ""}`);
     const health = runtime.health || {};
     const status = health.status || (runtime.enabled ? "unverified" : "disabled");
     if (pill?.dataset) pill.dataset.health = status;
+    renderSidebarAiStatus(status, runtime);
     if (status === "connected") {
       const lat = typeof health.latency_ms === "number" ? ` (${health.latency_ms}ms)` : "";
       const fb = runtime.fallback_model ? ` · fb: ${runtime.fallback_model}` : "";
@@ -2766,6 +3654,7 @@ async function refreshAssistantStatus(verify = false) {
     return runtime;
   } catch {
     if (pill?.dataset) pill.dataset.health = "error";
+    renderSidebarAiStatus("error");
     badge.textContent = "unavailable";
     return null;
   }
@@ -2776,12 +3665,12 @@ async function refreshAssistantStatus(verify = false) {
 const FUNCTION_PAGES = {
   overview: {
     eyebrow: "POWER BI DATA WORKSPACE",
-    title: "Data & BI Overview",
-    description: "Inspect the imported tables (read-only) and view business signals.",
+    title: "Data & BI",
+    description: "Key metrics and trends from the imported data, with a preview of every table.",
   },
   operations: {
-    eyebrow: "ENTERPRISE FLOW MAP",
-    title: "Operations & What-if",
+    eyebrow: "OPERATING MODEL",
+    title: "Operating Model",
     description: "Live Order-to-Cash & Procure-to-Pay flow map with shared staff/inventory pools and inline What-if simulation.",
   },
   assistant: {
@@ -2821,14 +3710,17 @@ function showFunctionPage(pageId, updateHash = true) {
   document.getElementById("page-title").textContent = config.title;
   document.getElementById("page-description").textContent = config.description;
   document.querySelector(".app-main")?.classList.toggle("assistant-mode", resolvedId === "assistant");
-  document.title = `${config.title} · HomeNest`;
+  document.title = `${config.title} · Alex`;
   if (updateHash && window.location.hash !== `#${resolvedId}`) {
     window.history.replaceState(null, "", `#${resolvedId}`);
   }
   if (requestedMode) {
     setOperationsMode(requestedMode);
+    fitCanvasView();
   } else if (resolvedId === "operations") {
-    scheduleDrawFlowConnectors();
+    fitCanvasView();
+  } else if (resolvedId === "overview") {
+    renderBiCharts();
   }
   document.querySelector(".app-main")?.scrollTo?.({ top: 0, behavior: "smooth" });
 }
@@ -2854,6 +3746,14 @@ function init() {
   document.getElementById("ops-mode-actual").addEventListener("click", () => setOperationsMode("actual"));
   document.getElementById("ops-mode-whatif").addEventListener("click", () => setOperationsMode("whatif"));
   document.getElementById("ops-drawer-close").addEventListener("click", closeInspectorDrawer);
+
+  document.getElementById("sim-view-alt")?.addEventListener("click", () => setWhatIfViewSide("alternative"));
+  document.getElementById("sim-view-base")?.addEventListener("click", () => setWhatIfViewSide("baseline"));
+  document.getElementById("canvas-zoom-in")?.addEventListener("click", () => setCanvasZoom(state.canvas.zoom + 0.15));
+  document.getElementById("canvas-zoom-out")?.addEventListener("click", () => setCanvasZoom(state.canvas.zoom - 0.15));
+  document.getElementById("canvas-fit-btn")?.addEventListener("click", fitCanvasView);
+  document.getElementById("canvas-reset-layout-btn")?.addEventListener("click", resetCanvasLayout);
+  initCanvasInteractions();
 
   document.getElementById("ops-object-search").addEventListener("change", (e) => {
     const val = e.target.value.trim();
@@ -2929,9 +3829,6 @@ function init() {
   document.getElementById("download-table-template-btn").addEventListener("click", () => {
     window.location.href = `/api/v1/data/tables/${encodeURIComponent(state.activeTableId)}/template`;
   });
-  document.querySelectorAll("[data-bi-view]").forEach((btn) =>
-    btn.addEventListener("click", () => setBiView(btn.dataset.biView))
-  );
   document.getElementById("data-table-search").addEventListener("input", (e) => {
     state.tableSearch = e.target.value;
     state.tablePage = 1;
@@ -2956,11 +3853,13 @@ function init() {
     renderActiveDataTable();
   });
 
-  window.addEventListener?.("resize", scheduleDrawFlowConnectors);
+  window.addEventListener?.("resize", fitCanvasView);
   document.getElementById("assistant-verify-btn")?.addEventListener("click", () =>
     refreshAssistantStatus(true)
   );
   refreshAssistantStatus(false);
+  document.getElementById("sidebar-ai-status")?.addEventListener("click", () => refreshAssistantStatus(true));
+  window.addEventListener?.("resize", scheduleBiChartRedraw);
   runAction("Loading Actual State and process configuration…", loadReference);
   runAction("Loading BI overview summary…", loadOverview);
 }

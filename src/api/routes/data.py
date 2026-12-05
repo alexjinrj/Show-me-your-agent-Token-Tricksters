@@ -115,6 +115,9 @@ def get_overview(context: ContextDependency) -> dict[str, Any]:
             "process_workload": operations_data["process_counts"],
         },
         "operations": operations_data,
+        "performance": service.performance(),
+        "accounting": accounting_data["summary"],
+        "sales": sales_data["summary"],
     }
 
 

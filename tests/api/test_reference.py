@@ -72,6 +72,25 @@ def test_overview_endpoint_returns_bi_charts_and_operations_summary(client: Test
     assert body["operations"]["summary"]["business_object_count"] == 550
 
 
+def test_overview_returns_margin_turnover_and_daily_trend(client: TestClient) -> None:
+    body = client.get("/api/overview").json()
+    perf = body["performance"]
+    assert perf["period"] == {
+        "start": "2026-08-28",
+        "end": "2026-09-12",
+        "days": 16,
+        "granularity": "day",
+    }
+    assert perf["kpis"]["revenue"] == "10462.53"
+    assert perf["kpis"]["gross_margin"] == "0.5846"
+    assert perf["kpis"]["inventory_turnover"] == "0.66"
+    assert len(perf["trend"]) == 16
+    assert sum(r["fulfilled"] + r["in_progress"] + r["backlog"] for r in perf["trend"]) == 500
+    assert len(perf["top_skus"]) == 8
+    assert body["sales"]["order_count"] == 500
+    assert "working_capital" in body["accounting"]
+
+
 def test_data_tables_endpoint_returns_all_eight_tables_and_process_overlays(
     client: TestClient,
 ) -> None:

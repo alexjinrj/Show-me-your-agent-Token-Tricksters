@@ -81,7 +81,7 @@ def test_compare_extra_warehouse_worker(client: TestClient) -> None:
     assert len(body["alternative"]["node_timeline"]) == 31
     assert body["baseline"]["actual_state_unchanged"] is True
     assert body["alternative"]["actual_state_unchanged"] is True
-    assert len(first.content) < 100_000
+    assert len(first.content) < 120_000
     # An extra warehouse worker reduces average waiting hours.
     diff = body["comparison"]["average_waiting_hours"]["difference"]
     assert diff.startswith("-") or diff == "0"
