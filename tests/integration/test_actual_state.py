@@ -8,8 +8,9 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from db.models import BusinessEventRow, CustomerRow
-from db.store import StateStore, commit_demo_files
+from db.ingest.importer import CsvImporter, commit_demo_files, dataset_files
+from db.snapshots import SnapshotStore
+from db.tables.business import BusinessEventRow, CustomerRow
 
 ORDER = (
     "customers",
@@ -23,81 +24,73 @@ ORDER = (
 )
 
 
-def seed(service: StateStore, demo_path: Path) -> None:
-    commit_demo_files(service, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
+def seed(importer: CsvImporter, demo_path: Path) -> None:
+    commit_demo_files(importer, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
 
 
-def test_rejected_ingestion_creates_no_events(service: StateStore, tmp_path: Path) -> None:
+def test_rejected_ingestion_creates_no_events(
+    importer: CsvImporter, snapshots: SnapshotStore, tmp_path: Path
+) -> None:
     source = tmp_path / "bad.csv"
     source.write_text(
         "customer_number,name,active,business_timestamp,data_origin,source_record_id\n"
         "C-1,Customer,true,not-a-date,source,1\n",
         encoding="utf-8",
     )
-    run_id, report = service.validate_csv(source, "customers", "v1")
+    run_id, report = importer.validate_csv(source, "customers", "v1")
     assert not report.valid
     with pytest.raises(ValueError, match="fully validated"):
-        service.commit_ingestion(run_id, "bad-file")
-    with Session(service.engine) as session:
+        importer.commit_ingestion(run_id, "bad-file")
+    with Session(importer.engine) as session:
         assert session.scalar(select(func.count()).select_from(BusinessEventRow)) == 0
         assert session.scalar(select(func.count()).select_from(CustomerRow)) == 0
 
 
-def test_import_csv_maps_upload_and_generates_master_lineage(
-    service: StateStore, tmp_path: Path
+RENAMED_CUSTOMER_COLUMNS = {
+    "customers": {"customer_number": "Customer ID", "name": "Customer Label", "active": "Enabled"}
+}
+
+
+def test_import_dataset_maps_columns_and_generates_lineage(
+    importer: CsvImporter, demo_path: Path, tmp_path: Path
 ) -> None:
-    source = tmp_path / "customer-upload.csv"
-    source.write_text(
-        "Customer ID,Customer Label,Enabled,Internal Note\n"
-        "C-UPLOAD-1,Uploaded Customer,true,not imported\n",
+    files = dataset_files(demo_path)
+    # Rename the customers columns as a real export might, and add a column we do not use.
+    lines = files["customers"].read_text(encoding="utf-8").splitlines()
+    header = lines[0].split(",")
+    keep = [header.index(c) for c in ("customer_number", "name", "active")]
+    renamed = tmp_path / "customers.csv"
+    renamed.write_text(
+        "\n".join(
+            ["Customer ID,Customer Label,Enabled,Internal Note"]
+            + [",".join([*(line.split(",")[i] for i in keep), "x"]) for line in lines[1:]]
+        )
+        + "\n",
         encoding="utf-8",
     )
+    files["customers"] = renamed
 
-    result = service.import_csv(
-        source,
-        source_type="customers",
-        field_mapping={
-            "customer_number": "Customer ID",
-            "name": "Customer Label",
-            "active": "Enabled",
-        },
-    )
+    result = importer.import_dataset(files, field_mappings=RENAMED_CUSTOMER_COLUMNS)
 
-    assert result["committed"] is True
-    assert result["validation"]["valid"] is True
-    assert result["ignored_columns"] == ["Internal Note"]
-    assert result["field_mapping"] == {
-        "customer_number": "Customer ID",
-        "name": "Customer Label",
-        "active": "Enabled",
-    }
-    with Session(service.engine) as session:
-        customer = session.scalar(
-            select(CustomerRow).where(CustomerRow.customer_number == "C-UPLOAD-1")
-        )
-        assert customer is not None
-        assert customer.name == "Uploaded Customer"
-        assert customer.source_record_id == "1"
-        assert customer.data_origin == "source"
-        assert customer.business_timestamp is not None
+    assert result["imported"] is True
+    assert result["files"]["customers"]["ignored_columns"] == ["Internal Note"]
+    with Session(importer.engine) as session:
+        customers = session.scalars(select(CustomerRow)).all()
+        assert len(customers) == 486
+        assert all(c.source_record_id and c.business_timestamp for c in customers)
+        assert {c.data_origin for c in customers} == {"source"}
 
-    duplicate = service.import_csv(
-        source,
-        source_type="customers",
-        field_mapping={
-            "customer_number": "Customer ID",
-            "name": "Customer Label",
-            "active": "Enabled",
-        },
-    )
-    assert duplicate["duplicate"] is True
+    again = importer.import_dataset(files, field_mappings=RENAMED_CUSTOMER_COLUMNS)
+    assert again["imported"] is True  # the same files can be imported again
+    with Session(importer.engine) as session:
+        assert session.scalar(select(func.count()).select_from(CustomerRow)) == 486
 
 
 def test_demo_ingestion_is_lineage_complete_and_idempotent(
-    service: StateStore, demo_path: Path
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
 ) -> None:
-    seed(service, demo_path)
-    counts = service.counts()
+    seed(importer, demo_path)
+    counts = snapshots.counts()
     assert counts == {
         "customers": 486,
         "suppliers": 8,
@@ -109,31 +102,33 @@ def test_demo_ingestion_is_lineage_complete_and_idempotent(
         "business_objects": 550,
     }
     path = demo_path / "customers.csv"
-    run_id, report = service.validate_csv(path, "customers", "adventureworks-v1")
+    run_id, report = importer.validate_csv(path, "customers", "adventureworks-v1")
     assert report.valid
-    key = f"demo:customers:{service.inspect_csv(path).sha256}"
-    result = service.commit_ingestion(run_id, key)
+    key = f"demo:customers:{importer.inspect_csv(path).sha256}"
+    result = importer.commit_ingestion(run_id, key)
     assert result["duplicate"] is True
-    assert service.counts() == counts
-    with Session(service.engine) as session:
+    assert snapshots.counts() == counts
+    with Session(importer.engine) as session:
         rows = session.scalars(select(CustomerRow)).all()
         assert all(
             row.source_file_id and row.source_record_id and row.ingestion_run_id for row in rows
         )
 
 
-def test_snapshot_is_canonical_and_detached(service: StateStore, demo_path: Path) -> None:
-    seed(service, demo_path)
+def test_snapshot_is_canonical_and_detached(
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
+) -> None:
+    seed(importer, demo_path)
     as_of = datetime.fromisoformat("2026-09-12T23:59:00+08:00")
-    first = service.create_snapshot(as_of)
-    bundle = service.load_snapshot(first.snapshot_id)
-    second = service.create_snapshot(as_of)
-    same_instant = service.create_snapshot(datetime.fromisoformat("2026-09-12T15:59:00+00:00"))
+    first = snapshots.create_snapshot(as_of)
+    bundle = snapshots.load_snapshot(first.snapshot_id)
+    second = snapshots.create_snapshot(as_of)
+    same_instant = snapshots.create_snapshot(datetime.fromisoformat("2026-09-12T15:59:00+00:00"))
     assert first.snapshot_id == second.snapshot_id
     assert first.snapshot_id == same_instant.snapshot_id
     assert first.content_hash == second.content_hash
     assert bundle.manifest.as_of_time == datetime.fromisoformat("2026-09-12T15:59:00+00:00")
-    assert bundle.manifest.content_hash == service.actual_state_hash()
+    assert bundle.manifest.content_hash == snapshots.actual_state_hash()
     assert len(bundle.records) == 1136
     customer = next(record for record in bundle.records if record.record_type == "customer")
     assert customer.data["business_timestamp"] == "2026-09-12T15:59:00+00:00"

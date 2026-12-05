@@ -2059,7 +2059,6 @@ summary {
 #document-form input[type="checkbox"] { width: 18px; height: 18px; min-height: 18px; padding: 0; }
 @media (max-width: 700px) { #document-form { grid-template-columns: 1fr; } }
 
-
 /* ---- Power BI Data Explorer & Visual Process Operation Model (2026-12-04) ---- */
 
 .mono,
@@ -2817,7 +2816,6 @@ summary {
   .explorer-kpis { grid-template-columns: 1fr; }
 }
 
-
 /* ---- Table Management CRUD, Upload Guide, & OOP Queue Styles (2026-12-04) ---- */
 
 .dataset-switcher {
@@ -2846,41 +2844,6 @@ summary {
   display: flex;
   flex-wrap: wrap;
   gap: 0.4rem;
-}
-
-.primary-chip-btn {
-  min-height: 32px;
-  padding: 0.3rem 0.78rem;
-  border: 1px solid #0f766e;
-  border-radius: 8px;
-  background: #0f766e;
-  color: #ffffff;
-  font-size: 0.75rem;
-  font-weight: 700;
-  cursor: pointer;
-  box-shadow: none;
-}
-
-.primary-chip-btn:hover:not(:disabled) {
-  background: #0b5d56;
-}
-
-.danger-chip-btn {
-  min-height: 32px;
-  padding: 0.3rem 0.75rem;
-  border: 1px solid #efc6cc;
-  border-radius: 8px;
-  background: #fff5f6;
-  color: #9c2736;
-  font-size: 0.75rem;
-  font-weight: 650;
-  cursor: pointer;
-  box-shadow: none;
-}
-
-.danger-chip-btn:hover:not(:disabled) {
-  background: #fde6e9;
-  border-color: #d67684;
 }
 
 .row-actions-cell {
@@ -2981,23 +2944,6 @@ summary {
 
 .full-span {
   grid-column: 1 / -1;
-}
-
-.checkbox-row {
-  flex-direction: row !important;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.checkbox-row input[type="checkbox"] {
-  width: 16px;
-  height: 16px;
-}
-
-.row-editor-fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.7rem;
 }
 
 /* ---- OOP Operation Model: Shared Pools, Tracer, & Node Queues ---- */
@@ -3230,7 +3176,6 @@ summary {
 
 @media (max-width: 620px) {
   .guide-grid { grid-template-columns: 1fr; }
-  .row-editor-fields { grid-template-columns: 1fr; }
   .op-model-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
@@ -3415,7 +3360,6 @@ summary {
   margin-top: 0.55rem;
   font-size: 0.74rem;
 }
-
 
 /* ---- Streaming AI tool-activity & dedicated Scenario Lab (2026-12-05) ---- */
 

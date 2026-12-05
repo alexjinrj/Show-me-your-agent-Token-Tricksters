@@ -67,14 +67,14 @@ def test_assistant_rejects_empty_message_and_blocks_injection(client: TestClient
     assert body["guardrails"]["status"] == "blocked"
 
 
-def test_table_mutation_updates_live_snapshot_without_rebuilding_runtime(
+def test_dataset_import_updates_live_snapshot_without_rebuilding_runtime(
     client: TestClient,
 ) -> None:
     runtime_before = client.app.state.runtime
     snap_before = client.get("/api/assistant/status").json()["snapshot_id"]
 
-    # Switch to synthetic_sme (writes DB & calls _refresh_snapshot, NOT _refresh_runtime).
-    reset_resp = client.post("/api/v1/data/reset", json={"dataset": "synthetic_sme"})
+    # Importing a dataset publishes a new snapshot; the agent runtime is not rebuilt.
+    reset_resp = client.post("/api/v1/data/import/demo", json={"dataset": "synthetic_sme"})
     assert reset_resp.status_code == 200
 
     runtime_after = client.app.state.runtime

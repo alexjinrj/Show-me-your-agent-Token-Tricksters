@@ -7,9 +7,8 @@ import pytest
 from pydantic import ValidationError
 
 from domain.serialization import canonical_data, canonical_hash, canonical_json
-from domain.simulation_models import ScenarioEvent, SimulationRunResult
-from domain.snapshot_models import DataSnapshot, SnapshotMeta, SnapshotRecord
-from domain.source_models import BusinessObject, Customer
+from domain.simulation.models import ScenarioEvent, SimulationRunResult
+from domain.snapshot.models import DataSnapshot, SnapshotMeta, SnapshotRecord
 
 UUIDS = {
     "customer": "d737346b-034a-4dc2-9698-0f5d181954d3",
@@ -22,73 +21,6 @@ UUIDS = {
 }
 NOW = datetime(2026, 9, 13, 9, 30, tzinfo=UTC)
 HASH = "a" * 64
-
-
-def lineage() -> dict[str, object]:
-    return {
-        "source_system": "demo_erp",
-        "source_file_id": UUIDS["file"],
-        "source_record_id": "row-1",
-        "ingestion_run_id": UUIDS["ingestion"],
-        "business_timestamp": NOW,
-        "ingested_at": NOW,
-        "mapping_version": "customer-v1",
-        "data_origin": "source",
-    }
-
-
-def test_actual_record_is_typed_immutable_and_json_compatible() -> None:
-    customer = Customer(
-        **lineage(),
-        customer_id=UUIDS["customer"],
-        customer_number="C-001",
-        name="Merlion Retail",
-        active=True,
-    )
-
-    assert customer.state_type == "actual"
-    assert canonical_data(customer)["business_timestamp"] == "2026-09-13T09:30:00+00:00"
-    with pytest.raises(ValidationError):
-        customer.name = "Changed"  # type: ignore[misc]
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [("customer_id", "not-a-uuid"), ("business_timestamp", datetime(2026, 9, 13))],
-)
-def test_actual_record_rejects_invalid_identity_or_naive_time(field: str, value: object) -> None:
-    values = {
-        **lineage(),
-        "customer_id": UUIDS["customer"],
-        "customer_number": "C-001",
-        "name": "Merlion Retail",
-        "active": True,
-        field: value,
-    }
-
-    with pytest.raises(ValidationError):
-        Customer.model_validate(values)
-
-
-def test_business_object_enforces_process_and_positive_quantity() -> None:
-    values = {
-        **lineage(),
-        "object_id": UUIDS["object"],
-        "object_number": "SO-001",
-        "object_type": "sales_order",
-        "process_id": "order_to_cash",
-        "current_node_id": "order_received",
-        "status": "open",
-        "entered_node_at": NOW,
-        "amount": Decimal("120.00"),
-        "quantity": Decimal("2"),
-    }
-    assert BusinessObject.model_validate(values).state_type == "actual"
-
-    with pytest.raises(ValidationError, match="does not match"):
-        BusinessObject.model_validate({**values, "process_id": "procure_to_pay"})
-    with pytest.raises(ValidationError):
-        BusinessObject.model_validate({**values, "quantity": 0})
 
 
 def test_snapshot_records_are_sorted_and_unique() -> None:

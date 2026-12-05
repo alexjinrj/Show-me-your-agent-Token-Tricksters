@@ -9,7 +9,7 @@ DEFAULT_DB_PATH = ".local/state.db"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_HOST_PORT = 8000
 DEFAULT_DEMO_DATA_DIR = "datasets/adventureworks_demo"
-DEFAULT_CONFIG_DIR = "src/domain/process_definitions"
+DEFAULT_CONFIG_DIR = "src/domain/process/yaml/processes"
 DEFAULT_WEB_DIR = "frontend"
 
 
@@ -46,7 +46,7 @@ class Settings:
 
     @property
     def database_url(self) -> str:
-        from db.database import sqlite_url
+        from db.engine import sqlite_url
 
         return sqlite_url(self.db_path)
 

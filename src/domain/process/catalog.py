@@ -1,15 +1,27 @@
+"""Load the YAML process definitions into a validated, read-only ``RuntimeProcessCatalog``.
+
+``load_runtime_process_catalog()`` is the entry point: it parses every file in
+``yaml/processes/``, checks each one against ``definitions.py`` and against the object
+attributes declared in ``yaml/objects/`` (``object_schema.py``), and hashes the result.
+The operation model, the simulator, the API and the AI tools all read this one catalog.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
 import yaml
 from pydantic import ValidationError
 
-from domain.model_types import ProcessId
-from domain.processes import ProcessDefinition
+from domain.model_types import ProcessId, ResourceType
+from domain.process.definitions import ProcessDefinition, ProcessNodeDefinition
 from domain.serialization import canonical_hash
+
+PROCESS_YAML_DIR = Path(__file__).parent / "yaml" / "processes"
 
 SUPPORTED_PROCESS_VERSIONS: dict[ProcessId, frozenset[int]] = {
     "order_to_cash": frozenset({2}),
@@ -73,7 +85,7 @@ def load_process_definitions(directory: str | Path) -> dict[ProcessId, ProcessDe
             raise ProcessConfigurationError(f"duplicate process_id: {definition.process_id}")
         definitions[definition.process_id] = definition
     catalog = dict(sorted(definitions.items()))
-    from domain.object_schema import (
+    from domain.process.object_schema import (
         ObjectSchemaError,
         load_object_schema_registry,
         validate_process_object_contract,
@@ -97,4 +109,69 @@ def hash_process_catalog(definitions: Mapping[ProcessId, ProcessDefinition]) -> 
 
     return canonical_hash(
         {process_id: definitions[process_id] for process_id in sorted(definitions)}
+    )
+
+
+@dataclass(frozen=True)
+class RuntimeProcessCatalog:
+    """Validated, read-only process structure consumed by the simulation engine."""
+
+    definitions: Mapping[ProcessId, ProcessDefinition]
+    version_label: str
+    content_hash: str
+
+    def definition(self, process_id: ProcessId) -> ProcessDefinition:
+        return self.definitions[process_id]
+
+    def node(self, process_id: ProcessId, node_id: str) -> ProcessNodeDefinition:
+        return self.definition(process_id).node(node_id)
+
+    def resource(self, process_id: ProcessId, node_id: str) -> ResourceType | None:
+        return self.node(process_id, node_id).resource
+
+    def processing_hours(self, process_id: ProcessId, node_id: str) -> Decimal:
+        duration = self.node(process_id, node_id).duration
+        if duration.kind == "fixed" and duration.hours is not None:
+            return duration.hours
+        if duration.kind == "parameter" and duration.parameter is not None:
+            return self.parameter(process_id, duration.parameter)
+        raise ValueError(f"activity duration is state-dependent: {process_id}.{node_id}")
+
+    def parameter(self, process_id: ProcessId, name: str) -> Decimal:
+        try:
+            return self.definition(process_id).parameters[name]
+        except KeyError as exc:
+            raise ValueError(f"missing process parameter: {process_id}.{name}") from exc
+
+    def next_node(self, process_id: ProcessId, node_id: str) -> str | None:
+        transitions = self.node(process_id, node_id).next
+        if not transitions:
+            return None
+        if len(transitions) != 1:
+            raise ValueError(f"simulation MVP requires one transition from {process_id}.{node_id}")
+        return transitions[0].target
+
+    def path_from(self, process_id: ProcessId, start_node_id: str) -> tuple[str, ...]:
+        path: list[str] = []
+        current: str | None = start_node_id
+        while current is not None:
+            if current in path:
+                raise ValueError(f"cycle detected in {process_id}: {current}")
+            path.append(current)
+            current = self.next_node(process_id, current)
+        return tuple(path)
+
+
+def load_runtime_process_catalog(
+    config_dir: Path | None = None,
+) -> RuntimeProcessCatalog:
+    root = config_dir or PROCESS_YAML_DIR
+    definitions = load_process_definitions(root)
+    versions = ",".join(
+        f"{process_id}:v{definition.version}" for process_id, definition in definitions.items()
+    )
+    return RuntimeProcessCatalog(
+        definitions=definitions,
+        version_label=versions,
+        content_hash=hash_process_catalog(definitions),
     )

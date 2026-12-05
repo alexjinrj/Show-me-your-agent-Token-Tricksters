@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from domain.simulation_models import ScenarioEvent
+from domain.simulation.models import ScenarioEvent
 
 
 def warehouse_capacity_increase(*, workers: int = 1) -> ScenarioEvent:

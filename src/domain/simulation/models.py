@@ -1,3 +1,11 @@
+"""Simulation data models.
+
+* ``StateRecord`` / ``StateRecordChange`` / ``ActivityRunStatus``: the simulator's mutable
+  working copy of the business (built from a ``DataSnapshot``) and what changed in it.
+* ``ScenarioEvent`` / ``SimulationSession`` / ``SimulationRunResult``: what the user asks for
+  and what a run returns.
+"""
+
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
@@ -10,11 +18,44 @@ from domain.model_types import (
     CanonicalModel,
     HashDigest,
     ProcessId,
+    RecordKind,
     ScenarioEventType,
+    StateType,
     UUIDString,
     _default_process_versions,
 )
-from domain.state_models import ActivityRunStatus, StateRecordChange
+
+# --- Simulator working copy --------------------------------------------------
+
+
+class StateRecord(CanonicalModel):
+    """One addressable row in the simulator's working copy of the business."""
+
+    record_id: str = Field(min_length=1)
+    record_kind: RecordKind
+    record_type: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    project_id: str = Field(min_length=1)
+    data: dict[str, Any] = Field(default_factory=dict)
+    references: tuple[str, ...] = ()
+    version: int = Field(default=1, gt=0)
+    state_type: StateType = "simulated"
+
+
+class StateRecordChange(CanonicalModel):
+    record_id: str = Field(min_length=1)
+    record_kind: RecordKind
+    record_type: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    operation: Literal["created", "updated"]
+    changed_fields: dict[str, Any] = Field(default_factory=dict)
+
+
+class ActivityRunStatus(CanonicalModel):
+    activity_id: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    subject_record_id: str = Field(min_length=1)
+    status: Literal["waiting", "running", "completed"]
+
+
+# --- Scenarios and results ---------------------------------------------------
 
 
 class ScenarioEvent(CanonicalModel):

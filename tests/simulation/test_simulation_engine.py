@@ -7,7 +7,8 @@ from pathlib import Path
 
 import yaml
 
-from db.store import StateStore, commit_demo_files
+from db.ingest.importer import CsvImporter, commit_demo_files
+from db.snapshots import SnapshotStore
 from domain.simulation import (
     expedited_supplier_delivery,
     inventory_replenishment,
@@ -15,8 +16,8 @@ from domain.simulation import (
     snapshot_to_state,
     warehouse_capacity_increase,
 )
-from domain.simulation_models import ScenarioEvent
-from domain.snapshot_models import DataSnapshot
+from domain.simulation.models import ScenarioEvent
+from domain.snapshot.models import DataSnapshot
 
 ORDER = (
     "customers",
@@ -30,14 +31,16 @@ ORDER = (
 )
 
 
-def snapshot(service: StateStore, demo_path: Path) -> DataSnapshot:
-    commit_demo_files(service, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
-    manifest = service.create_snapshot(datetime.fromisoformat("2026-09-12T23:59:00+08:00"))
-    return service.load_snapshot(manifest.snapshot_id)
+def snapshot(importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path) -> DataSnapshot:
+    commit_demo_files(importer, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
+    manifest = snapshots.create_snapshot(datetime.fromisoformat("2026-09-12T23:59:00+08:00"))
+    return snapshots.load_snapshot(manifest.snapshot_id)
 
 
-def test_snapshot_adapter_is_deeply_isolated(service: StateStore, demo_path: Path) -> None:
-    bundle = snapshot(service, demo_path)
+def test_snapshot_adapter_is_deeply_isolated(
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
+) -> None:
+    bundle = snapshot(importer, snapshots, demo_path)
     before = deepcopy(bundle.model_dump(mode="python"))
     state = snapshot_to_state(bundle)
     inventory = state.records_of_type("inventory_position")[0]
@@ -48,9 +51,9 @@ def test_snapshot_adapter_is_deeply_isolated(service: StateStore, demo_path: Pat
 
 
 def test_snapshot_adapter_builds_simulated_working_copy(
-    service: StateStore, demo_path: Path
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
 ) -> None:
-    state = snapshot_to_state(snapshot(service, demo_path))
+    state = snapshot_to_state(snapshot(importer, snapshots, demo_path))
 
     assert state.records_of_type("inventory_position")
     assert state.records_of_type("sales_order")
@@ -59,10 +62,10 @@ def test_snapshot_adapter_builds_simulated_working_copy(
 
 
 def test_reproducibility_and_actual_state_immutability(
-    service: StateStore, demo_path: Path
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
 ) -> None:
-    bundle = snapshot(service, demo_path)
-    before = service.actual_state_hash()
+    bundle = snapshot(importer, snapshots, demo_path)
+    before = snapshots.actual_state_hash()
     first = run_simulation(bundle, [], 30, 42)
     second = run_simulation(bundle, [], 30, 42)
     assert first.result_hash == second.result_hash
@@ -76,13 +79,13 @@ def test_reproducibility_and_actual_state_immutability(
     assert changed_kinds == {"object", "event", "activity_run"}
     assert any(checkpoint.new_event_record_ids for checkpoint in first.checkpoints)
     assert first.process_definition_versions == {"order_to_cash": 2, "procure_to_pay": 2}
-    assert service.actual_state_hash() == before
+    assert snapshots.actual_state_hash() == before
 
 
 def test_required_scenarios_are_deterministic_and_traceable(
-    service: StateStore, demo_path: Path
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
 ) -> None:
-    bundle = snapshot(service, demo_path)
+    bundle = snapshot(importer, snapshots, demo_path)
     baseline = run_simulation(bundle, [], 30, 42)
     capacity = run_simulation(bundle, [warehouse_capacity_increase()], 30, 42)
     expedited = run_simulation(bundle, [expedited_supplier_delivery()], 30, 42)
@@ -96,9 +99,9 @@ def test_required_scenarios_are_deterministic_and_traceable(
 
 
 def test_order_arrival_uses_shared_inventory_and_resources(
-    service: StateStore, demo_path: Path
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
 ) -> None:
-    bundle = snapshot(service, demo_path)
+    bundle = snapshot(importer, snapshots, demo_path)
     event = ScenarioEvent(
         event_type="order_arrival",
         effective_day=Decimal("1"),
@@ -118,10 +121,10 @@ def test_order_arrival_uses_shared_inventory_and_resources(
 
 
 def test_inventory_replenishment_updates_detached_state_and_accounting(
-    service: StateStore, demo_path: Path
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
 ) -> None:
-    bundle = snapshot(service, demo_path)
-    actual_state_before = service.actual_state_hash()
+    bundle = snapshot(importer, snapshots, demo_path)
+    actual_state_before = snapshots.actual_state_hash()
     result = run_simulation(
         bundle,
         [
@@ -151,26 +154,28 @@ def test_inventory_replenishment_updates_detached_state_and_accounting(
     assert impact.lines[0].debit > 0
     assert impact.lines[1].account == "CASH"
     assert impact.lines[1].credit == impact.lines[0].debit
-    assert service.actual_state_hash() == actual_state_before
+    assert snapshots.actual_state_hash() == actual_state_before
 
 
-def test_every_accounting_impact_balances(service: StateStore, demo_path: Path) -> None:
-    result = run_simulation(snapshot(service, demo_path), [], 30, 42)
+def test_every_accounting_impact_balances(
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
+) -> None:
+    result = run_simulation(snapshot(importer, snapshots, demo_path), [], 30, 42)
     assert result.accounting_impacts
     for impact in result.accounting_impacts:
         assert sum(line.debit for line in impact.lines) == sum(line.credit for line in impact.lines)
 
 
 def test_process_parameter_changes_runtime_without_python_business_logic_changes(
-    service: StateStore, demo_path: Path, tmp_path: Path
+    importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path, tmp_path: Path
 ) -> None:
-    bundle = snapshot(service, demo_path)
+    bundle = snapshot(importer, snapshots, demo_path)
     event = ScenarioEvent(
         event_type="order_arrival",
         effective_day=Decimal("1"),
         payload={"sku": "TT-R982", "quantity": "1", "order_number": "YAML-DRIVEN"},
     )
-    source = Path(__file__).parents[2] / "src" / "domain" / "process_definitions"
+    source = Path(__file__).parents[2] / "src" / "domain" / "process" / "yaml" / "processes"
     for name in ("order_to_cash.yaml", "procure_to_pay.yaml"):
         (tmp_path / name).write_text((source / name).read_text(encoding="utf-8"), encoding="utf-8")
     raw = yaml.safe_load((tmp_path / "order_to_cash.yaml").read_text(encoding="utf-8"))

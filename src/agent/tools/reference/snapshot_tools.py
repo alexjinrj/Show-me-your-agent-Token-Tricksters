@@ -2,7 +2,7 @@
 
 * ``inspect_snapshot``        headline KPIs and bottlenecks (same definitions as the dashboard)
 * ``describe_tables``         the data catalog: datasets, columns, meanings, value ranges, relations
-* ``query_snapshot_records``  one structured query over one dataset (``domain.dataset_query``)
+* ``query_snapshot_records``  one structured query over one dataset (``domain.analytics.query``)
 
 All three only receive ``load_snapshot``; none can reach the database.
 """
@@ -15,8 +15,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent.tools.contracts import ToolExecutionContext, ToolSpec
-from domain.business_metrics import balances_by_account, inventory_risk, sales_summary
-from domain.data_catalog import (
+from domain.analytics.catalog import (
     DATASET_NAMES,
     DATASETS,
     DatasetName,
@@ -24,12 +23,13 @@ from domain.data_catalog import (
     relations_of,
     sample_values,
 )
-from domain.dataset_query import DatasetQuery, run_query
-from domain.operation_model import OperationModel
+from domain.analytics.metrics import balances_by_account, inventory_risk, sales_summary
+from domain.analytics.operation_model import OperationModel
+from domain.analytics.query import DatasetQuery, run_query
+from domain.process.catalog import RuntimeProcessCatalog
 from domain.serialization import canonical_data
-from domain.simulation.process_runtime import RuntimeProcessCatalog
-from domain.snapshot_models import SnapshotLoader
-from domain.snapshot_tables import build_tables
+from domain.snapshot.models import SnapshotLoader
+from domain.snapshot.tables import build_tables
 
 
 class InspectSnapshotInput(BaseModel):

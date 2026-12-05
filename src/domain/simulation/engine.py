@@ -11,7 +11,11 @@ from typing import Any, cast
 import simpy
 
 from domain.model_types import ProcessId
-from domain.processes import (
+from domain.process.catalog import (
+    RuntimeProcessCatalog,
+    load_runtime_process_catalog,
+)
+from domain.process.definitions import (
     ConditionDefinition,
     DurationDefinition,
     EventOutputDefinition,
@@ -21,15 +25,7 @@ from domain.processes import (
     StateEffectDefinition,
 )
 from domain.serialization import canonical_hash, canonical_json
-from domain.simulation.process_runtime import (
-    RuntimeProcessCatalog,
-    load_runtime_process_catalog,
-)
-from domain.simulation.state import (
-    SimulationState,
-    snapshot_to_state,
-)
-from domain.simulation_models import (
+from domain.simulation.models import (
     AccountingImpact,
     AccountingLine,
     ScenarioEvent,
@@ -37,9 +33,13 @@ from domain.simulation_models import (
     SimulationMetrics,
     SimulationRunResult,
     SimulationTraceEvent,
+    StateRecord,
 )
-from domain.snapshot_models import DataSnapshot
-from domain.state_models import StateRecord
+from domain.simulation.state import (
+    SimulationState,
+    snapshot_to_state,
+)
+from domain.snapshot.models import DataSnapshot
 
 MONEY = Decimal("0.01")
 NUMBER = Decimal("0.0001")
@@ -59,7 +59,6 @@ ACCOUNT_CODES = {
     "cost_of_goods_sold": "COST_OF_GOODS_SOLD",
     "goods_received_not_invoiced": "GOODS_RECEIVED_NOT_INVOICED",
 }
-
 
 
 def _money(value: Decimal) -> Decimal:

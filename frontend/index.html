@@ -71,12 +71,13 @@
                     <option value="northwind_mini">northwind_mini (9 orders)</option>
                     <option value="adventureworks_demo">adventureworks_demo (500 orders)</option>
                   </select>
-                  <button id="dataset-reset-btn" class="secondary-button-dark" type="button">Load / Reset</button>
+                  <button id="dataset-reset-btn" class="secondary-button-dark" type="button">Load demo</button>
+                  <button id="open-import-dataset-btn" class="secondary-button-dark" type="button">Import dataset (8 CSV)</button>
                 </div>
               </div>
               <div id="bi-view-tabs" class="bi-view-tabs" role="tablist" aria-label="Overview display mode">
                 <button type="button" data-bi-view="both" class="active">All (BI + Tables)</button>
-                <button type="button" data-bi-view="tables">Table Manager</button>
+                <button type="button" data-bi-view="tables">Tables</button>
                 <button type="button" data-bi-view="charts">Executive Charts</button>
               </div>
             </div>
@@ -111,16 +112,15 @@
             <section id="data-explorer-panel" class="panel data-explorer-panel" aria-labelledby="data-explorer-heading">
               <div class="panel-heading">
                 <div>
-                  <p class="module-kicker">POWER BI DATA MODEL &amp; TABLE MANAGER</p>
-                  <h2 id="data-explorer-heading">Uploaded Tables, Schemas &amp; Row Editor</h2>
+                  <p class="module-kicker">IMPORTED DATA (READ-ONLY)</p>
+                  <h2 id="data-explorer-heading">The 8 tables of the current snapshot</h2>
                 </div>
                 <div class="explorer-head-actions">
-                  <button id="toggle-upload-guide" class="secondary-button-dark" type="button">Upload Guide (8 Schemas)</button>
-                  <button id="open-custom-table-btn" class="secondary-button-dark" type="button">+ New Custom Table</button>
+                  <button id="toggle-upload-guide" class="secondary-button-dark" type="button">Import guide (8 files)</button>
                   <button id="export-table-csv" class="secondary-button-dark" type="button">Export CSV</button>
                 </div>
               </div>
-              <p class="section-lead">Manage all 8 Operation-Model tables or upload custom CSV tables. Edit/delete rows, replace a whole table, or download CSV templates.</p>
+              <p class="section-lead">Data changes only by importing a complete dataset (all 8 CSV files, validated together). To explore changes, run a scenario in the Scenario Lab.</p>
 
               <section id="upload-guide-panel" class="upload-guide-panel" hidden></section>
 
@@ -134,10 +134,7 @@
                 <div class="explorer-table-controls">
                   <div id="data-table-origins" class="origin-pills"></div>
                   <div class="table-crud-actions">
-                    <button id="add-table-row-btn" class="primary-chip-btn" type="button">+ Add Row</button>
-                    <button id="replace-table-csv-btn" class="secondary-button-dark" type="button">Replace CSV</button>
-                    <button id="download-table-template-btn" class="secondary-button-dark" type="button">Template</button>
-                    <button id="delete-table-btn" class="danger-chip-btn" type="button">Clear Table</button>
+                    <button id="download-table-template-btn" class="secondary-button-dark" type="button">CSV template</button>
                   </div>
                 </div>
               </div>
@@ -338,56 +335,22 @@
       </div>
     </div>
 
-    <dialog id="custom-table-dialog" class="data-upload-dialog" aria-labelledby="custom-table-title">
+    <dialog id="import-dataset-dialog" class="data-upload-dialog" aria-labelledby="import-dataset-title">
       <div class="dialog-heading">
-        <div><p class="module-kicker">NEW CUSTOM TABLE</p><h2 id="custom-table-title">Upload Custom CSV Table</h2></div>
-        <button id="close-custom-table" class="icon-button" type="button" aria-label="Close custom table dialog">×</button>
+        <div><p class="module-kicker">IMPORT DATASET</p><h2 id="import-dataset-title">Replace all data with 8 CSV files</h2></div>
+        <button id="close-import-dataset" class="icon-button" type="button" aria-label="Close import dialog">×</button>
       </div>
-      <p class="section-lead">Upload any CSV file as a new BI table (stored in SQLite for Power BI exploration).</p>
-      <form id="custom-table-form" class="data-upload-form">
-        <label>Table ID (lowercase slug)<input id="custom-table-id" placeholder="e.g. marketing_spend" pattern="[a-z][a-z0-9_-]{1,60}" required /></label>
-        <label>Display Name<input id="custom-table-label" placeholder="e.g. Marketing Spend" required /></label>
-        <label class="full-span">Description<input id="custom-table-desc" placeholder="Optional notes about this table" /></label>
-        <label class="full-span">CSV file<input id="custom-table-file" type="file" accept=".csv,text/csv" required /></label>
-        <div class="dialog-actions">
-          <button type="submit">Create / Update Custom Table</button>
-        </div>
-      </form>
-      <div id="custom-table-status" class="upload-status" role="status" aria-live="polite">Choose any CSV with a header row.</div>
-    </dialog>
-
-    <dialog id="replace-table-dialog" class="data-upload-dialog" aria-labelledby="replace-table-title">
-      <div class="dialog-heading">
-        <div><p class="module-kicker">REPLACE CANONICAL TABLE</p><h2 id="replace-table-title">Re-upload Table CSV</h2></div>
-        <button id="close-replace-table" class="icon-button" type="button" aria-label="Close replace table dialog">×</button>
-      </div>
-      <p class="section-lead">Validates the whole CSV before replacing all rows of <strong id="replace-table-target"></strong>.</p>
-      <form id="replace-table-form" class="data-upload-form">
-        <label>CSV file<input id="replace-table-file" type="file" accept=".csv,text/csv" required /></label>
+      <p class="section-lead">Select all 8 files at once, named after their table (<span id="import-dataset-names" class="mono"></span>). Every file is validated first; if any is invalid nothing changes.</p>
+      <form id="import-dataset-form" class="data-upload-form">
+        <label class="full-span">CSV files<input id="import-dataset-files" type="file" accept=".csv,text/csv" multiple required /></label>
         <label>Data origin
-          <select id="replace-table-origin"><option value="source">Source</option><option value="synthetic">Synthetic</option></select>
+          <select id="import-dataset-origin"><option value="source">Source</option><option value="synthetic">Synthetic</option></select>
         </label>
-        <label class="full-span checkbox-row"><input id="replace-table-cascade" type="checkbox" /> <span>Cascade clear dependent tables if foreign keys exist (e.g. inventory/orders when replacing items)</span></label>
         <div class="dialog-actions">
-          <button type="submit">Validate &amp; Replace Table</button>
+          <button type="submit">Validate &amp; Import</button>
         </div>
       </form>
-      <div id="replace-table-status" class="upload-status" role="status" aria-live="polite">Select a valid CSV file matching this table's schema.</div>
-    </dialog>
-
-    <dialog id="row-editor-dialog" class="data-upload-dialog" aria-labelledby="row-editor-title">
-      <div class="dialog-heading">
-        <div><p class="module-kicker">ROW EDITOR</p><h2 id="row-editor-title">Add / Edit Row</h2></div>
-        <button id="close-row-editor" class="icon-button" type="button" aria-label="Close row editor">×</button>
-      </div>
-      <p id="row-editor-subtitle" class="section-lead">Changes are saved immediately to SQLite and republish the DataSnapshot &amp; OOP Operation Model.</p>
-      <form id="row-editor-form" class="data-upload-form">
-        <div id="row-editor-fields" class="row-editor-fields full-span"></div>
-        <div class="dialog-actions">
-          <button type="submit">Save Row</button>
-        </div>
-      </form>
-      <div id="row-editor-status" class="upload-status" role="status" aria-live="polite"></div>
+      <div id="import-dataset-status" class="upload-status" role="status" aria-live="polite"></div>
     </dialog>
 
     <script src="/app.js?v=ux-refactor-20261205"></script>

@@ -3,26 +3,26 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from domain.operation_model import OperationModel
-from domain.simulation.process_runtime import load_runtime_process_catalog
-from domain.snapshot_models import DataSnapshot
-from ingest.csv_ingestion import SOURCE_TYPES
+from db.ingest.csv_validation import SOURCE_TYPES
+from domain.analytics.operation_model import OperationModel
+from domain.process.catalog import load_runtime_process_catalog
+from domain.snapshot.models import DataSnapshot
 
 
 def _build_synthetic_sme_snapshot() -> tuple[DataSnapshot, object]:
-    from db.database import create_schema, make_engine
-    from db.store import StateStore, seed_dataset
+    from db.engine import create_schema, make_engine
+    from db.ingest.importer import seed_dataset
+    from db.snapshots import SnapshotStore
 
     data_dir = Path(__file__).parents[2] / "datasets" / "synthetic_sme"
     engine = make_engine()
     create_schema(engine)
-    store = StateStore(engine, source_system="test")
     meta = seed_dataset(
-        store,
+        engine,
         data_dir,
         as_of=datetime.fromisoformat("2026-09-12T23:59:00+08:00"),
     )
-    return store.load_snapshot(meta.snapshot_id), load_runtime_process_catalog()
+    return SnapshotStore(engine).load_snapshot(meta.snapshot_id), load_runtime_process_catalog()
 
 
 def test_operation_model_hydrates_oop_objects_and_node_queues() -> None:

@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Any, Literal, get_args
 
 from domain.serialization import to_decimal
-from domain.snapshot_models import DataSnapshot
+from domain.snapshot.models import DataSnapshot
 
 TableName = Literal[
     "sales_orders",

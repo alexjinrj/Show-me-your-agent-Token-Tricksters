@@ -7,7 +7,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import Engine, create_engine, event
 
-from db.models import Base
+from db.tables import Base
 
 ALEMBIC_INI_PATH = Path(__file__).with_name("alembic.ini")
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")

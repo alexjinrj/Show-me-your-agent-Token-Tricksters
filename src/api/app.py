@@ -29,7 +29,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     resolved = settings if settings is not None else load_settings()
 
-    # Step 1: Bootstrap SQLite StateStore, base DataSnapshot, and LangGraph AgentRuntime on startup.
+    # Step 1: Bootstrap SQLite, base DataSnapshot, and LangGraph AgentRuntime on startup.
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from api.runtime import build_runtime

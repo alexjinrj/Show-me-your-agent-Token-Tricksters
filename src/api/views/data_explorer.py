@@ -1,6 +1,6 @@
 """Data & BI page (GET /api/v1/data/tables): table rows plus per-table KPIs and charts.
 
-Rows come from ``domain.snapshot_tables``; this module only adds presentation: column
+Rows come from ``domain.snapshot.tables``; this module only adds presentation: column
 labels, a headline number, four KPI tiles, and one breakdown chart per table.
 """
 
@@ -11,10 +11,10 @@ from collections.abc import Callable
 from decimal import Decimal
 from typing import Any, cast
 
-from db.table_manager import CANONICAL_TABLE_SPECS
+from db.ingest.contract import TABLE_SPECS
 from domain.serialization import canonical_data
-from domain.snapshot_models import DataSnapshot
-from domain.snapshot_tables import Row, TableName, build_tables
+from domain.snapshot.models import DataSnapshot
+from domain.snapshot.tables import Row, TableName, build_tables
 
 ZERO = Decimal("0")
 
@@ -347,53 +347,15 @@ _VIEWS: dict[TableName, tuple[Callable[[list[Row]], dict[str, Any]], Callable[[R
 
 def _canonical_table(table_id: TableName, rows: list[Row]) -> dict[str, Any]:
     present, row_key = _VIEWS[table_id]
-    spec = CANONICAL_TABLE_SPECS[table_id]
+    spec = TABLE_SPECS[table_id]
     return {
         "id": table_id,
         **present(rows),
         "row_count": len(rows),
         "origins": dict(sorted(Counter(r["data_origin"] for r in rows).items())),
-        "editable": True,
-        "is_custom": False,
         "primary_key": spec["primary_key"],
         "required_columns": spec["required_columns"],
         "rows": [{"row_key": row_key(r), **r} for r in rows],
-    }
-
-
-def _custom_table(custom: dict[str, Any]) -> dict[str, Any]:
-    rows = [
-        {**row, "row_key": str(row.get("_row_id", idx))}
-        for idx, row in enumerate(custom["rows"], start=1)
-    ]
-    columns = list(custom["columns"])
-    first_col = columns[0]["key"] if columns else "row_key"
-    value_counts = Counter(str(r.get(first_col, "")) for r in rows[:200])
-    return {
-        "id": custom["table_id"],
-        "label": custom["label"],
-        "category": "Custom",
-        "description": custom["description"],
-        "row_count": len(rows),
-        "editable": True,
-        "is_custom": True,
-        "primary_key": "_row_id",
-        "required_columns": [c["key"] for c in columns],
-        "headline": {"label": "Columns", "value": len(columns), "format": "number"},
-        "origins": {"custom": len(rows)},
-        "filter_field": None,
-        "kpis": [
-            _kpi("Rows", len(rows)),
-            _kpi("Columns", len(columns)),
-            _kpi("Kind", "Custom BI", "text"),
-        ],
-        "breakdown": _bars(
-            f"Top values in {first_col}",
-            "number",
-            [(label or "(empty)", count, "") for label, count in value_counts.most_common(8)],
-        ),
-        "columns": columns,
-        "rows": rows,
     }
 
 
@@ -414,14 +376,11 @@ def _node_objects(rows: list[Row]) -> dict[str, list[Row]]:
 def build_data_tables(
     snapshot: DataSnapshot,
     source_manifest: dict[str, Any],
-    *,
-    custom_tables: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Project all 8 canonical tables (plus any custom BI tables) from one snapshot."""
+    """Project all 8 canonical tables from one snapshot (read-only)."""
 
     rows_by_table = build_tables(snapshot)
     tables = [_canonical_table(table_id, rows_by_table[table_id]) for table_id in _VIEWS]
-    tables += [_custom_table(custom) for custom in custom_tables or []]
     orders = rows_by_table["sales_orders"] + rows_by_table["purchase_orders"]
     manifest = snapshot.manifest
     return cast(

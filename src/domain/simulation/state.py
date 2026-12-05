@@ -6,8 +6,8 @@ from decimal import Decimal
 from typing import Any, Literal, cast
 
 from domain.serialization import canonical_hash
-from domain.snapshot_models import DataSnapshot
-from domain.state_models import ActivityRunStatus, StateRecord, StateRecordChange
+from domain.simulation.models import ActivityRunStatus, StateRecord, StateRecordChange
+from domain.snapshot.models import DataSnapshot
 
 
 def _decimal(value: object) -> Decimal:

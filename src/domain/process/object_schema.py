@@ -1,8 +1,10 @@
+"""Object attribute schemas (``yaml/objects/*.yaml``) and the check that every attribute a
+process YAML reads or writes is declared there with a compatible type."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -10,8 +12,7 @@ import yaml
 from pydantic import Field, ValidationError, model_validator
 
 from domain.model_types import CanonicalModel, ProcessId
-from domain.processes import ProcessDefinition
-from domain.state_models import StateRecord
+from domain.process.definitions import ProcessDefinition
 
 AttributeType = Literal["string", "decimal", "integer", "boolean", "datetime", "json"]
 
@@ -60,67 +61,9 @@ class ObjectSchemaRegistry(CanonicalModel):
         except KeyError as exc:
             raise ObjectSchemaError(f"unknown object type: {object_type}") from exc
 
-    def validate_record(self, record: StateRecord) -> None:
-        if record.record_kind != "object":
-            return
-        definition = self.definition(record.record_type)
-        unknown = sorted(set(record.data) - set(definition.attributes))
-        missing = sorted(
-            name
-            for name, attribute in definition.attributes.items()
-            if attribute.required and name not in record.data and attribute.default is None
-        )
-        if unknown:
-            raise ObjectSchemaError(f"{record.record_id} has undeclared attributes: {unknown}")
-        if missing:
-            raise ObjectSchemaError(f"{record.record_id} is missing attributes: {missing}")
-        for name, value in record.data.items():
-            _validate_attribute_value(
-                record.record_id,
-                name,
-                value,
-                definition.attributes[name],
-            )
-
-
-def _validate_attribute_value(
-    record_id: str,
-    name: str,
-    value: Any,
-    definition: ObjectAttributeDefinition,
-) -> None:
-    try:
-        if definition.type == "string":
-            if not isinstance(value, str):
-                raise ValueError("must be a string")
-            if definition.allowed_values and value not in definition.allowed_values:
-                raise ValueError(f"must be one of {sorted(definition.allowed_values)}")
-        elif definition.type == "decimal":
-            numeric = Decimal(str(value))
-            if not numeric.is_finite():
-                raise ValueError("must be finite")
-            if definition.minimum is not None and numeric < definition.minimum:
-                raise ValueError(f"must be at least {definition.minimum}")
-        elif definition.type == "integer":
-            if isinstance(value, bool) or int(value) != Decimal(str(value)):
-                raise ValueError("must be an integer")
-            if definition.minimum is not None and Decimal(str(value)) < definition.minimum:
-                raise ValueError(f"must be at least {definition.minimum}")
-        elif definition.type == "boolean":
-            if not isinstance(value, bool):
-                raise ValueError("must be a boolean")
-        elif definition.type == "datetime":
-            parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
-            if parsed.tzinfo is None or parsed.utcoffset() is None:
-                raise ValueError("must include a timezone offset")
-    except (InvalidOperation, TypeError, ValueError) as exc:
-        raise ObjectSchemaError(f"{record_id}.{name} {exc}") from exc
-
 
 def load_object_schema_registry(directory: str | Path | None = None) -> ObjectSchemaRegistry:
-    schema_directory = (
-        Path(directory) if directory else Path(__file__).with_name("object_definitions")
-    )
+    schema_directory = Path(directory) if directory else Path(__file__).parent / "yaml" / "objects"
     paths = sorted((*schema_directory.glob("*.yaml"), *schema_directory.glob("*.yml")))
     if not paths:
         raise ObjectSchemaError(f"no object schema YAML files found in: {schema_directory}")

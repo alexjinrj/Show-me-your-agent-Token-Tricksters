@@ -7,8 +7,8 @@ from datetime import datetime
 from pathlib import Path
 
 from api.settings import load_dotenv_if_present, load_settings
-from db.database import create_schema, make_engine, run_migrations, sqlite_url
-from db.store import StateStore, seed_dataset
+from db.engine import create_schema, make_engine, run_migrations, sqlite_url
+from db.ingest.importer import seed_dataset
 
 
 def _cmd_serve(args: argparse.Namespace) -> None:
@@ -32,12 +32,12 @@ def _cmd_seed(args: argparse.Namespace) -> None:
     as_of = datetime.fromisoformat(args.as_of) if args.as_of else None
     engine = make_engine(sqlite_url(db_path))
     create_schema(engine)
-    store = StateStore(engine, source_system="microsoft-adventureworks-demo")
     meta = seed_dataset(
-        store,
+        engine,
         data_dir,
         as_of=as_of,
         company_id="SG-SME-001",
+        source_system="microsoft-adventureworks-demo",
     )
     print(f"Seeded {db_path} from {data_dir} -> snapshot {meta.snapshot_id} ({meta.content_hash})")
 
@@ -47,7 +47,7 @@ def _cmd_migrate(args: argparse.Namespace) -> None:
 
     db_path = load_settings().db_path.resolve()
     print(f"Target database: {db_path}")
-    print("Target revision: head (0008_custom_tables)")
+    print("Target revision: head (0009_drop_custom_tables)")
     if not args.apply:
         print("Preview only. Stop API, back up this database, then rerun with --apply.")
         return

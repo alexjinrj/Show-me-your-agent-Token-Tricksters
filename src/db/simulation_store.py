@@ -8,18 +8,18 @@ from typing import cast
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
-from db.models import (
+from db.tables.simulation import (
     AccountingImpactRow,
     SimulationEventRow,
     SimulationResultRow,
     SimulationRunRow,
     SimulationSessionRow,
-    StateSnapshotRow,
 )
+from db.tables.snapshots import StateSnapshotRow
 from domain.model_types import ScenarioEventType
 from domain.simulation.engine import run_simulation
-from domain.simulation_models import ScenarioEvent, SimulationRunResult, SimulationSession
-from domain.snapshot_models import DataSnapshot
+from domain.simulation.models import ScenarioEvent, SimulationRunResult, SimulationSession
+from domain.snapshot.models import DataSnapshot
 
 
 class SimulationService:

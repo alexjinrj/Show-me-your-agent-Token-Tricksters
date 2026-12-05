@@ -1,50 +1,52 @@
-"""Data plane routes: snapshot overview, Power BI table CRUD, schemas, and operation model."""
+"""Data routes: read the current snapshot (overview, tables, processes, operation model) and
+replace the whole dataset by importing 8 CSV files. There is no row-level editing: data
+changes only by importing a complete, validated dataset; what-ifs happen in simulations.
+"""
 
 from __future__ import annotations
 
 import secrets
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.app import get_context
 from api.context import DemoContext
 from api.views import BusinessDashboardService, build_data_tables, load_all_processes
-from db.table_manager import TableManager
-from domain.operation_model import OperationModel
-
-# ---------------------------------------------------------------------------
-# Routers & Shared Helpers
-# ---------------------------------------------------------------------------
+from db.ingest import contract
+from db.ingest.importer import CsvImporter, import_demo_dataset
+from domain.analytics.operation_model import OperationModel
 
 reference_router = APIRouter(prefix="/api", tags=["reference"])
-tables_router = APIRouter(prefix="/api/v1/data", tags=["data-tables"])
+tables_router = APIRouter(prefix="/api/v1/data", tags=["data"])
 ROUTERS = (reference_router, tables_router)
 
 ContextDependency = Annotated[DemoContext, Depends(get_context)]
+DemoDataset = Literal["synthetic_sme", "northwind_mini", "adventureworks_demo"]
 
 
-def _context(request: Request) -> DemoContext:
-    context = request.app.state.context
-    if not isinstance(context, DemoContext):  # pragma: no cover - defensive
-        raise RuntimeError("demo context is not initialized")
-    return context
+class ImportDatasetPayload(BaseModel):
+    """All 8 files of one dataset, as CSV text keyed by table id."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    files: dict[str, Annotated[str, Field(min_length=1, max_length=4_000_000)]]
+    data_origin: Literal["source", "derived", "synthetic"] = "source"
 
 
-def _manager(context: DemoContext) -> TableManager:
-    return TableManager(context.engine)
+class DemoDatasetPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset: DemoDataset
 
 
-def _is_canonical_table(context: DemoContext, table_id: str) -> bool:
-    return any(t["id"] == table_id for t in _manager(context).get_schemas()["canonical_tables"])
-
-
-def _authorize_table_write(request: Request, supplied: str | None) -> None:
-    """Allow writes with a valid BC_UPLOAD_TOKEN, or loopback-only local dev without a token."""
+def _authorize_import(request: Request, supplied: str | None) -> None:
+    """Allow imports with a valid BC_UPLOAD_TOKEN, or loopback-only local dev without a token."""
 
     configured = request.app.state.settings.upload_token
     if configured is not None:
@@ -54,58 +56,28 @@ def _authorize_table_write(request: Request, supplied: str | None) -> None:
     if request.app.state.settings.host in {"127.0.0.1", "localhost", "::1"}:
         return
     raise HTTPException(
-        status_code=503,
-        detail="Table writes disabled when non-local without BC_UPLOAD_TOKEN",
+        status_code=503, detail="Imports are disabled when non-local without BC_UPLOAD_TOKEN"
     )
 
 
-def _refresh_snapshot(
-    context: DemoContext,
-    *,
-    as_of: datetime | None = None,
+def _publish(
+    context: DemoContext, result: dict[str, Any], manifest: dict[str, Any]
 ) -> dict[str, Any]:
-    """Publish a fresh immutable DataSnapshot without rebuilding the stateless AgentRuntime."""
+    """After a successful import, publish the new snapshot every reader will see next."""
 
-    meta = context.refresh_base_snapshot(as_of=as_of)
-    return dict(meta.model_dump(mode="json"))
-
-
-# ---------------------------------------------------------------------------
-# Request Payloads
-# ---------------------------------------------------------------------------
-
-
-class ReplaceCsvPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    csv_text: str = Field(min_length=1, max_length=4_000_000)
-    data_origin: Literal["source", "derived", "synthetic"] = "source"
-    cascade: bool = False
-
-
-class CustomTablePayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    table_id: str = Field(min_length=2, max_length=61)
-    label: str = Field(min_length=1, max_length=160)
-    description: str = Field(default="", max_length=500)
-    csv_text: str = Field(min_length=1, max_length=4_000_000)
-
-
-class RowUpsertPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    row: dict[str, Any]
-
-
-class ResetDatasetPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    dataset: Literal["synthetic_sme", "northwind_mini", "adventureworks_demo"]
+    if not result["imported"]:
+        return {"schema_version": "data-import-v1", "result": result, "snapshot": None}
+    context.source_manifest = manifest
+    meta = context.refresh_base_snapshot()
+    return {
+        "schema_version": "data-import-v1",
+        "result": result,
+        "snapshot": meta.model_dump(mode="json"),
+    }
 
 
 # ---------------------------------------------------------------------------
-# 1. Consolidated BI Overview, Process Catalog & OOP Operation Model
+# Read: everything below is computed from the current DataSnapshot
 # ---------------------------------------------------------------------------
 
 
@@ -174,205 +146,82 @@ def get_snapshot(context: ContextDependency) -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------------------
-# 2. Power BI Data Tables, Templates, Row CRUD, Custom Tables & Dataset Reset
-# ---------------------------------------------------------------------------
-
-
 @tables_router.get("/tables")
-def list_data_tables(request: Request) -> dict[str, Any]:
-    context = _context(request)
-    custom = _manager(context).list_custom_tables()
-    return build_data_tables(
-        context.base_snapshot(),
-        context.source_manifest,
-        custom_tables=custom,
-    )
+def list_data_tables(context: ContextDependency) -> dict[str, Any]:
+    return build_data_tables(context.base_snapshot(), context.source_manifest)
+
+
+# ---------------------------------------------------------------------------
+# Import: the only way business data changes
+# ---------------------------------------------------------------------------
 
 
 @tables_router.get("/schemas")
-def list_data_schemas(request: Request) -> dict[str, Any]:
-    return _manager(_context(request)).get_schemas()
+def list_data_schemas() -> dict[str, Any]:
+    return contract.schemas()
 
 
 @tables_router.get("/tables/{table_id}/template")
-def download_table_template(table_id: str, request: Request) -> PlainTextResponse:
+def download_table_template(table_id: str) -> PlainTextResponse:
     try:
-        csv_text = _manager(_context(request)).csv_template(table_id)
+        csv_text = contract.csv_template(table_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return PlainTextResponse(
         content=csv_text,
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{table_id}_template.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{table_id}.csv"'},
     )
 
 
-@tables_router.post("/tables/custom")
-def create_custom_table(
-    body: CustomTablePayload,
+@tables_router.post("/import")
+def import_dataset(
+    body: ImportDatasetPayload,
     request: Request,
+    context: ContextDependency,
     x_upload_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _authorize_table_write(request, x_upload_token)
-    context = _context(request)
+    """Replace the business data with 8 uploaded CSV files (validated together, all or nothing)."""
+
+    _authorize_import(request, x_upload_token)
+    with tempfile.TemporaryDirectory(prefix="dataset-import-") as tmp:
+        files: dict[str, Path] = {}
+        for name, text in body.files.items():
+            if name not in contract.TABLE_SPECS:
+                raise HTTPException(status_code=422, detail=f"unknown dataset file {name!r}")
+            files[name] = Path(tmp) / f"{name}.csv"
+            files[name].write_text(text, encoding="utf-8")
+        try:
+            result = CsvImporter(context.engine, source_system="upload").import_dataset(
+                files, default_data_origin=body.data_origin
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    manifest = {
+        "dataset": "Uploaded dataset",
+        "imported_at": datetime.now(UTC).isoformat(),
+        "batch_id": result["batch_id"],
+        "row_counts": {name: item["row_count"] for name, item in result["files"].items()},
+    }
+    return _publish(context, result, manifest)
+
+
+@tables_router.post("/import/demo")
+def import_demo(
+    body: DemoDatasetPayload,
+    request: Request,
+    context: ContextDependency,
+    x_upload_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Replace the business data with one of the bundled demo datasets."""
+
+    _authorize_import(request, x_upload_token)
+    data_dir = Path(request.app.state.settings.demo_data_dir).parent / body.dataset
+    if not data_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"dataset directory not found: {body.dataset}")
     try:
-        result = _manager(context).create_or_replace_custom_table(
-            table_id=body.table_id,
-            label=body.label,
-            description=body.description,
-            csv_text=body.csv_text,
-        )
+        result = import_demo_dataset(context.engine, data_dir)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"schema_version": "data-table-write-v1", "result": result}
-
-
-@tables_router.put("/tables/{table_id}/csv")
-def replace_table_csv(
-    table_id: str,
-    body: ReplaceCsvPayload,
-    request: Request,
-    x_upload_token: str | None = Header(default=None),
-) -> dict[str, Any]:
-    """Validate and replace an entire canonical table from uploaded CSV text."""
-
-    # Step 1: Verify caller authorization for database writes.
-    _authorize_table_write(request, x_upload_token)
-    context = _context(request)
-
-    # Step 2: Run full schema validation and atomic replacement inside TableManager.
-    try:
-        result = _manager(context).replace_canonical_table_csv(
-            table_id,
-            body.csv_text,
-            data_origin=body.data_origin,
-            default_as_of=datetime.now(UTC).isoformat(),
-            cascade=body.cascade,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    # Step 3: If validation rejected the CSV, return diagnostic errors without refreshing snapshot.
-    if not result.get("replaced"):
-        return {"schema_version": "data-table-write-v1", "result": result, "snapshot": None}
-
-    # Step 4: Publish a fresh immutable snapshot; AgentRuntime reads it dynamically per turn.
-    snapshot = _refresh_snapshot(context)
-    return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
-
-
-@tables_router.delete("/tables/{table_id}")
-def delete_or_clear_table(
-    table_id: str,
-    request: Request,
-    cascade: bool = Query(default=False),
-    x_upload_token: str | None = Header(default=None),
-) -> dict[str, Any]:
-    """Clear rows of a canonical table or permanently delete a custom CSV table."""
-
-    _authorize_table_write(request, x_upload_token)
-    context = _context(request)
-    try:
-        result = _manager(context).clear_or_delete_table(table_id, cascade=cascade)
-    except ValueError as exc:
-        status = 404 if "not found" in str(exc).lower() else 409
-        raise HTTPException(status_code=status, detail=str(exc)) from exc
-
-    # Canonical table clears publish a fresh DataSnapshot without rebuilding AgentRuntime.
-    snapshot = _refresh_snapshot(context) if result.get("kind") == "canonical" else None
-    return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
-
-
-@tables_router.post("/tables/{table_id}/rows")
-def create_table_row(
-    table_id: str,
-    body: RowUpsertPayload,
-    request: Request,
-    x_upload_token: str | None = Header(default=None),
-) -> dict[str, Any]:
-    """Insert or update a single row inside a canonical or custom table."""
-
-    _authorize_table_write(request, x_upload_token)
-    context = _context(request)
-    try:
-        result = _manager(context).upsert_row(
-            table_id,
-            body.row,
-            default_as_of=datetime.now(UTC).isoformat(),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    snapshot = _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
-    return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
-
-
-@tables_router.put("/tables/{table_id}/rows/{row_key:path}")
-def update_table_row(
-    table_id: str,
-    row_key: str,
-    body: RowUpsertPayload,
-    request: Request,
-    x_upload_token: str | None = Header(default=None),
-) -> dict[str, Any]:
-    """Update an existing table row addressed by its natural primary key."""
-
-    _authorize_table_write(request, x_upload_token)
-    context = _context(request)
-    try:
-        result = _manager(context).upsert_row(
-            table_id,
-            body.row,
-            row_key=row_key,
-            default_as_of=datetime.now(UTC).isoformat(),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    snapshot = _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
-    return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
-
-
-@tables_router.delete("/tables/{table_id}/rows/{row_key:path}")
-def delete_table_row(
-    table_id: str,
-    row_key: str,
-    request: Request,
-    x_upload_token: str | None = Header(default=None),
-) -> dict[str, Any]:
-    """Delete one row addressed by its natural primary key."""
-
-    _authorize_table_write(request, x_upload_token)
-    context = _context(request)
-    try:
-        result = _manager(context).delete_row(table_id, row_key)
-    except ValueError as exc:
-        status = 404 if "not found" in str(exc).lower() else 409
-        raise HTTPException(status_code=status, detail=str(exc)) from exc
-    snapshot = _refresh_snapshot(context) if _is_canonical_table(context, table_id) else None
-    return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
-
-
-@tables_router.post("/reset")
-def reset_demo_dataset(
-    body: ResetDatasetPayload,
-    request: Request,
-    x_upload_token: str | None = Header(default=None),
-) -> dict[str, Any]:
-    """Reset the SQLite Actual State from a chosen built-in demo dataset and rebuild snapshot."""
-
-    _authorize_table_write(request, x_upload_token)
-    context = _context(request)
-    datasets_root = Path(request.app.state.settings.demo_data_dir).parent
-    try:
-        result = _manager(context).reset_to_dataset(
-            body.dataset,
-            datasets_root,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    context.source_manifest = result["source_manifest"]
-    snapshot = _refresh_snapshot(
-        context,
-        as_of=context.store.latest_business_timestamp(),
-    )
-    return {"schema_version": "data-table-write-v1", "result": result, "snapshot": snapshot}
+    manifest = result.pop("source_manifest")
+    return _publish(context, result, manifest)

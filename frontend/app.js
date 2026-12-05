@@ -25,8 +25,6 @@ const state = {
   resourceCapacities: {},
   selectedProcessId: null,
   selectedNodeId: null,
-  editingRowKey: null,
-  editingTableId: null,
   lastRun: null,
   baselineSessionId: null,
   baselineRunId: null,
@@ -213,10 +211,6 @@ function renderOopObjectTracer(model) {
     if (activeObj.linked_pos?.length) {
       meta.appendChild(el("span", "status-pill tone-info", `PO: ${activeObj.linked_pos.join(", ")}`));
     }
-    const moveBtn = el("button", "secondary-button-dark", "Move / Edit Order");
-    moveBtn.type = "button";
-    moveBtn.addEventListener("click", () => openObjectEditorByNumber(activeObj));
-    meta.appendChild(moveBtn);
     bar.appendChild(meta);
   }
   container.appendChild(bar);
@@ -247,15 +241,6 @@ function applyTracedObjectHighlights() {
       btn.classList.toggle("trace-upcoming", st === "upcoming");
     });
   });
-}
-
-function openObjectEditorByNumber(obj) {
-  const tableId = obj.object_type === "sales_order" ? "sales_orders" : "purchase_orders";
-  const table = state.dataTables.find((t) => t.id === tableId);
-  const row = table?.rows?.find((r) => r.order_number === obj.object_number);
-  if (table && row) {
-    openRowEditor(table, row);
-  }
 }
 
 function selectProcessNode(lane, queue) {
@@ -489,10 +474,6 @@ function renderNodeDetail(lane, queue) {
       traceBtn.type = "button";
       traceBtn.addEventListener("click", () => selectTracedObject(obj.object_number));
       actTd.appendChild(traceBtn);
-      const editBtn = el("button", "mini-action-btn", "Move/Edit");
-      editBtn.type = "button";
-      editBtn.addEventListener("click", () => openObjectEditorByNumber(obj));
-      actTd.appendChild(editBtn);
       tr.appendChild(actTd);
 
       tbody.appendChild(tr);
@@ -606,8 +587,8 @@ function renderUploadGuide() {
   if (!panel || !state.dataSchemas) return;
   panel.innerHTML = "";
   const header = el("div", "guide-header");
-  header.appendChild(el("h3", null, "What Can You Upload?"));
-  header.appendChild(el("p", "muted", state.dataSchemas.custom_table_rules?.note || ""));
+  header.appendChild(el("h3", null, "What a dataset import needs"));
+  header.appendChild(el("p", "muted", "One CSV per table below, imported together. Download a template to see the columns."));
   panel.appendChild(header);
 
   const grid = el("div", "guide-grid");
@@ -615,7 +596,6 @@ function renderUploadGuide() {
     const card = el("div", "guide-card");
     const top = el("div", "guide-card-top");
     top.appendChild(el("b", null, spec.label));
-    top.appendChild(el("span", "status-pill tone-good", "Feeds Operation Model"));
     card.appendChild(top);
     card.appendChild(el("p", "muted", spec.description));
     card.appendChild(el("p", "mono guide-cols", `Required: ${spec.required_columns.join(", ")}`));
@@ -623,13 +603,6 @@ function renderUploadGuide() {
     const tplBtn = el("a", "mini-action-btn", "Download Template");
     tplBtn.href = `/api/v1/data/tables/${encodeURIComponent(spec.id)}/template`;
     btns.appendChild(tplBtn);
-    const repBtn = el("button", "mini-action-btn", "Replace CSV");
-    repBtn.type = "button";
-    repBtn.addEventListener("click", () => {
-      selectDataTable(spec.id);
-      openReplaceTableDialog();
-    });
-    btns.appendChild(repBtn);
     card.appendChild(btns);
     grid.appendChild(card);
   });
@@ -682,7 +655,7 @@ function renderDataExplorer(payload) {
     btn.type = "button";
     btn.dataset.tableId = table.id;
     const head = el("div", "dtc-top");
-    head.appendChild(el("span", "dtc-cat", table.is_custom ? "CUSTOM BI" : table.category));
+    head.appendChild(el("span", "dtc-cat", table.category));
     head.appendChild(el("span", "dtc-count mono", `${formatNumber(table.row_count)} rows`));
     btn.appendChild(head);
     btn.appendChild(el("strong", null, table.label));
@@ -724,13 +697,6 @@ function renderActiveDataTable() {
 
   document.getElementById("data-table-title").textContent = `${table.label} (${formatNumber(table.row_count)} rows)`;
   document.getElementById("data-table-subtitle").textContent = table.description;
-
-  const replaceBtn = document.getElementById("replace-table-csv-btn");
-  const tplBtn = document.getElementById("download-table-template-btn");
-  const delBtn = document.getElementById("delete-table-btn");
-  if (replaceBtn) replaceBtn.hidden = Boolean(table.is_custom);
-  if (tplBtn) tplBtn.hidden = Boolean(table.is_custom);
-  if (delBtn) delBtn.textContent = table.is_custom ? "Delete Table" : "Clear Table";
 
   const originsEl = document.getElementById("data-table-origins");
   originsEl.innerHTML = "";
@@ -794,7 +760,7 @@ function renderActiveDataTable() {
   const grid = document.getElementById("data-table-grid");
   grid.innerHTML = "";
   if (!pageRows.length) {
-    grid.appendChild(el("p", "inventory-empty-state", "No rows match your current filter (or table is empty). Click '+ Add Row' or 'Replace CSV' to populate."));
+    grid.appendChild(el("p", "inventory-empty-state", "No rows match your current filter (or the imported dataset has none)."));
     return;
   }
 
@@ -821,7 +787,6 @@ function renderActiveDataTable() {
     th.appendChild(sortBtn);
     headTr.appendChild(th);
   });
-  headTr.appendChild(el("th", null, "Actions"));
   thead.appendChild(headTr);
   tableEl.appendChild(thead);
 
@@ -841,257 +806,60 @@ function renderActiveDataTable() {
       }
       tr.appendChild(td);
     });
-    const actTd = el("td", "row-actions-cell");
-    const editBtn = el("button", "mini-action-btn", "Edit");
-    editBtn.type = "button";
-    editBtn.addEventListener("click", () => openRowEditor(table, row));
-    actTd.appendChild(editBtn);
-    const delRowBtn = el("button", "mini-action-btn danger", "Del");
-    delRowBtn.type = "button";
-    delRowBtn.addEventListener("click", () =>
-      runAction(`Deleting row ${row.row_key}…`, () => deleteTableRow(table.id, row.row_key))
-    );
-    actTd.appendChild(delRowBtn);
-    tr.appendChild(actTd);
     tbody.appendChild(tr);
   });
   tableEl.appendChild(tbody);
   grid.appendChild(tableEl);
 }
 
-function editableFieldsForTable(table) {
-  if (table.is_custom) {
-    return table.columns.map((c) => ({ key: c.key, label: c.label, kind: c.type }));
-  }
-  const map = {
-    sales_orders: [
-      { key: "order_number", label: "Order #", pk: true },
-      { key: "customer_number", label: "Customer #" },
-      { key: "sku", label: "SKU" },
-      { key: "quantity", label: "Quantity", kind: "number" },
-      { key: "unit_price", label: "Unit Price (SGD)", kind: "number" },
-      { key: "status", label: "Process Status (Node)", options: state.dataSchemas?.sales_statuses || ["open", "backlog", "shipped", "paid"] },
-      { key: "priority", label: "Priority", kind: "number", default: "0" },
-      { key: "order_date", label: "Order Date (ISO)" },
-      { key: "due_date", label: "Due Date (ISO)" },
-      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
-    ],
-    purchase_orders: [
-      { key: "order_number", label: "PO #", pk: true },
-      { key: "supplier_number", label: "Supplier #" },
-      { key: "sku", label: "SKU" },
-      { key: "quantity", label: "Quantity", kind: "number" },
-      { key: "unit_cost", label: "Unit Cost (SGD)", kind: "number" },
-      { key: "status", label: "Process Status (Node)", options: state.dataSchemas?.purchase_statuses || ["open", "ordered", "received", "paid"] },
-      { key: "priority", label: "Priority", kind: "number", default: "0" },
-      { key: "order_date", label: "Order Date (ISO)" },
-      { key: "due_date", label: "Due Date (ISO)" },
-      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
-    ],
-    inventory: [
-      { key: "sku", label: "SKU", pk: true },
-      { key: "warehouse", label: "Warehouse", pk: true, default: "SG-WH-01" },
-      { key: "quantity", label: "On-Hand Quantity", kind: "number" },
-      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
-    ],
-    items: [
-      { key: "sku", label: "SKU", pk: true },
-      { key: "name", label: "Product Name" },
-      { key: "standard_cost", label: "Standard Cost", kind: "number" },
-      { key: "list_price", label: "List Price", kind: "number" },
-      { key: "reorder_point", label: "Reorder Point", kind: "number" },
-      { key: "active", label: "Active", options: ["true", "false"] },
-      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
-    ],
-    customers: [
-      { key: "customer_number", label: "Customer #", pk: true },
-      { key: "name", label: "Name" },
-      { key: "active", label: "Active", options: ["true", "false"] },
-      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
-    ],
-    suppliers: [
-      { key: "supplier_number", label: "Supplier #", pk: true },
-      { key: "name", label: "Name" },
-      { key: "active", label: "Active", options: ["true", "false"] },
-      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
-    ],
-    resources: [
-      { key: "resource_type", label: "Resource Role", pk: true, options: ["sales_staff", "warehouse_staff", "finance_staff", "purchasing_staff"] },
-      { key: "process_id", label: "Process", options: ["order_to_cash", "procure_to_pay"] },
-      { key: "node_id", label: "Activity Node ID", pk: true },
-      { key: "capacity_units", label: "Capacity Units", kind: "number" },
-      { key: "effective_at", label: "Effective At (ISO)" },
-      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
-    ],
-    opening_balances: [
-      { key: "account_code", label: "Account Code", pk: true },
-      { key: "amount", label: "Amount (SGD)", kind: "number" },
-      { key: "currency", label: "Currency", default: "SGD" },
-      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
-    ],
-  };
-  return map[table.id] || [];
-}
-
-function openRowEditor(table, existingRow = null) {
-  state.editingTableId = table.id;
-  state.editingRowKey = existingRow ? existingRow.row_key : null;
-  document.getElementById("row-editor-title").textContent = existingRow
-    ? `Edit ${table.label} · ${existingRow.row_key}`
-    : `Add Row to ${table.label}`;
-  document.getElementById("row-editor-status").textContent = "";
-
-  const fieldsWrap = document.getElementById("row-editor-fields");
-  fieldsWrap.innerHTML = "";
-  const fields = editableFieldsForTable(table);
-  fields.forEach((f) => {
-    const label = el("label", null, f.label);
-    const val = existingRow ? existingRow[f.key] : (f.default ?? "");
-    if (f.options) {
-      const sel = document.createElement("select");
-      sel.dataset.fieldKey = f.key;
-      f.options.forEach((optVal) => {
-        const opt = document.createElement("option");
-        opt.value = optVal;
-        opt.textContent = optVal;
-        if (String(val) === String(optVal)) opt.selected = true;
-        sel.appendChild(opt);
-      });
-      if (existingRow && f.pk) sel.disabled = true;
-      label.appendChild(sel);
-    } else {
-      const inp = document.createElement("input");
-      inp.dataset.fieldKey = f.key;
-      inp.value = val !== undefined && val !== null ? String(val) : "";
-      if (f.kind === "number") inp.step = "any";
-      if (existingRow && f.pk) inp.disabled = true;
-      label.appendChild(inp);
-    }
-    fieldsWrap.appendChild(label);
-  });
-  document.getElementById("row-editor-dialog").showModal();
-}
-
-async function saveRowEditor(event) {
-  event.preventDefault();
-  const tableId = state.editingTableId;
-  if (!tableId) return;
-  const rowPayload = {};
-  document.querySelectorAll("#row-editor-fields [data-field-key]").forEach((elNode) => {
-    const val = elNode.value.trim();
-    if (val !== "") rowPayload[elNode.dataset.fieldKey] = val;
-  });
-  const statusEl = document.getElementById("row-editor-status");
-  statusEl.textContent = "Saving row and refreshing snapshot…";
-  const path = state.editingRowKey
-    ? `/api/v1/data/tables/${encodeURIComponent(tableId)}/rows/${encodeURIComponent(state.editingRowKey)}`
-    : `/api/v1/data/tables/${encodeURIComponent(tableId)}/rows`;
-  await api(path, {
-    method: state.editingRowKey ? "PUT" : "POST",
-    headers: tableWriteHeaders(),
-    body: JSON.stringify({ row: rowPayload }),
-  });
-  document.getElementById("row-editor-dialog").close();
-  await refreshAllData();
-}
-
-async function deleteTableRow(tableId, rowKey) {
-  await api(
-    `/api/v1/data/tables/${encodeURIComponent(tableId)}/rows/${encodeURIComponent(rowKey)}`,
-    { method: "DELETE", headers: tableWriteHeaders() }
-  );
-  await refreshAllData();
-}
-
-function openReplaceTableDialog() {
-  const table = state.dataTables.find((t) => t.id === state.activeTableId);
-  if (!table || table.is_custom) return;
-  document.getElementById("replace-table-target").textContent = `${table.label} (${table.id})`;
-  document.getElementById("replace-table-file").value = "";
-  document.getElementById("replace-table-cascade").checked = false;
-  document.getElementById("replace-table-status").textContent = "Select a valid CSV file matching this table's schema.";
-  document.getElementById("replace-table-dialog").showModal();
-}
-
-async function submitReplaceTableCsv(event) {
-  event.preventDefault();
-  const tableId = state.activeTableId;
-  const file = document.getElementById("replace-table-file").files?.[0];
-  if (!file) throw new Error("Choose a CSV file");
-  const csvText = await file.text();
-  const origin = document.getElementById("replace-table-origin").value;
-  const cascade = document.getElementById("replace-table-cascade").checked;
-  const statusEl = document.getElementById("replace-table-status");
-  statusEl.textContent = "Validating and replacing table…";
-  const resp = await api(`/api/v1/data/tables/${encodeURIComponent(tableId)}/csv`, {
-    method: "PUT",
-    headers: tableWriteHeaders(),
-    body: JSON.stringify({ csv_text: csvText, data_origin: origin, cascade }),
-  });
-  if (!resp.result?.replaced) {
-    const issue = resp.result?.validation?.issues?.[0];
-    statusEl.textContent = `Rejected: ${issue?.message || "validation failed"}`;
-    return;
-  }
-  document.getElementById("replace-table-dialog").close();
-  await refreshAllData();
-}
-
-async function submitCustomTable(event) {
-  event.preventDefault();
-  const tableId = document.getElementById("custom-table-id").value.trim();
-  const label = document.getElementById("custom-table-label").value.trim();
-  const desc = document.getElementById("custom-table-desc").value.trim();
-  const file = document.getElementById("custom-table-file").files?.[0];
-  if (!file) throw new Error("Choose a CSV file");
-  const csvText = await file.text();
-  const statusEl = document.getElementById("custom-table-status");
-  statusEl.textContent = "Creating custom table…";
-  const resp = await api("/api/v1/data/tables/custom", {
-    method: "POST",
-    headers: tableWriteHeaders(),
-    body: JSON.stringify({ table_id: tableId, label, description: desc, csv_text: csvText }),
-  });
-  state.activeTableId = resp.result.table_id;
-  document.getElementById("custom-table-dialog").close();
-  await refreshAllData();
-}
-
-async function confirmClearOrDeleteTable() {
-  const table = state.dataTables.find((t) => t.id === state.activeTableId);
-  if (!table) return;
-  const promptText = table.is_custom
-    ? `Delete custom table "${table.label}" permanently?`
-    : `Clear all ${table.row_count} rows from "${table.label}"?`;
-  if (!window.confirm(promptText)) return;
-  try {
-    await api(`/api/v1/data/tables/${encodeURIComponent(table.id)}`, {
-      method: "DELETE",
-      headers: tableWriteHeaders(),
-    });
-  } catch (err) {
-    if (String(err.message).includes("cascade=true") && window.confirm(`${err.message}\n\nClear dependent tables (cascade) as well?`)) {
-      await api(`/api/v1/data/tables/${encodeURIComponent(table.id)}?cascade=true`, {
-        method: "DELETE",
-        headers: tableWriteHeaders(),
-      });
-    } else {
-      throw err;
-    }
-  }
-  await refreshAllData();
-}
-
-async function resetDemoDataset() {
+async function loadDemoDataset() {
   const dataset = document.getElementById("dataset-reset-select").value;
-  if (!window.confirm(`Load built-in dataset "${dataset}"? This replaces the 8 canonical tables.`)) {
+  if (!window.confirm(`Load demo dataset "${dataset}"? This replaces all imported data.`)) {
     return;
   }
-  await api("/api/v1/data/reset", {
+  await api("/api/v1/data/import/demo", {
     method: "POST",
     headers: tableWriteHeaders(),
     body: JSON.stringify({ dataset }),
   });
+  await refreshAllData();
+}
+
+function openImportDatasetDialog() {
+  const names = state.dataSchemas?.dataset_files || [];
+  document.getElementById("import-dataset-form").reset();
+  document.getElementById("import-dataset-names").textContent = names.map((n) => `${n}.csv`).join(", ");
+  document.getElementById("import-dataset-status").textContent = "";
+  document.getElementById("import-dataset-dialog").showModal();
+}
+
+async function submitDatasetImport(event) {
+  event.preventDefault();
+  const statusEl = document.getElementById("import-dataset-status");
+  const expected = state.dataSchemas?.dataset_files || [];
+  const files = {};
+  for (const file of document.getElementById("import-dataset-files").files || []) {
+    files[file.name.replace(/\.csv$/i, "").toLowerCase()] = await file.text();
+  }
+  const missing = expected.filter((name) => !(name in files));
+  if (missing.length) {
+    statusEl.textContent = `Missing: ${missing.map((n) => `${n}.csv`).join(", ")}`;
+    return;
+  }
+  statusEl.textContent = "Validating all 8 files…";
+  const resp = await api("/api/v1/data/import", {
+    method: "POST",
+    headers: tableWriteHeaders(),
+    body: JSON.stringify({ files, data_origin: document.getElementById("import-dataset-origin").value }),
+  });
+  if (!resp.result?.imported) {
+    const problems = Object.entries(resp.result?.files || {})
+      .filter(([, report]) => !report.valid)
+      .map(([name, report]) => `${name}.csv: ${report.issues?.[0]?.message || "invalid"}`);
+    statusEl.textContent = `Nothing imported. ${problems.join(" · ")}`;
+    return;
+  }
+  document.getElementById("import-dataset-dialog").close();
   await refreshAllData();
 }
 
@@ -2642,46 +2410,22 @@ function init() {
   );
   document.getElementById("export-table-csv").addEventListener("click", exportActiveTableCsv);
   document.getElementById("dataset-reset-btn").addEventListener("click", () =>
-    runAction("Loading dataset…", resetDemoDataset)
+    runAction("Loading demo dataset…", loadDemoDataset)
+  );
+  document.getElementById("open-import-dataset-btn").addEventListener("click", openImportDatasetDialog);
+  document.getElementById("close-import-dataset").addEventListener("click", () =>
+    document.getElementById("import-dataset-dialog").close()
+  );
+  document.getElementById("import-dataset-form").addEventListener("submit", (event) =>
+    runAction("Importing dataset…", () => submitDatasetImport(event))
   );
   document.getElementById("toggle-upload-guide").addEventListener("click", () => {
     const p = document.getElementById("upload-guide-panel");
     p.hidden = !p.hidden;
   });
-  document.getElementById("open-custom-table-btn").addEventListener("click", () => {
-    document.getElementById("custom-table-form").reset();
-    document.getElementById("custom-table-status").textContent = "Choose any CSV with a header row.";
-    document.getElementById("custom-table-dialog").showModal();
-  });
-  document.getElementById("close-custom-table").addEventListener("click", () =>
-    document.getElementById("custom-table-dialog").close()
-  );
-  document.getElementById("custom-table-form").addEventListener("submit", (event) =>
-    runAction("Uploading custom table…", () => submitCustomTable(event))
-  );
-  document.getElementById("add-table-row-btn").addEventListener("click", () => {
-    const tbl = state.dataTables.find((t) => t.id === state.activeTableId);
-    if (tbl) openRowEditor(tbl, null);
-  });
-  document.getElementById("replace-table-csv-btn").addEventListener("click", openReplaceTableDialog);
-  document.getElementById("close-replace-table").addEventListener("click", () =>
-    document.getElementById("replace-table-dialog").close()
-  );
-  document.getElementById("replace-table-form").addEventListener("submit", (event) =>
-    runAction("Replacing table CSV…", () => submitReplaceTableCsv(event))
-  );
   document.getElementById("download-table-template-btn").addEventListener("click", () => {
     window.location.href = `/api/v1/data/tables/${encodeURIComponent(state.activeTableId)}/template`;
   });
-  document.getElementById("delete-table-btn").addEventListener("click", () =>
-    runAction("Updating table…", confirmClearOrDeleteTable)
-  );
-  document.getElementById("close-row-editor").addEventListener("click", () =>
-    document.getElementById("row-editor-dialog").close()
-  );
-  document.getElementById("row-editor-form").addEventListener("submit", (event) =>
-    runAction("Saving row…", () => saveRowEditor(event))
-  );
   document.querySelectorAll("[data-bi-view]").forEach((btn) =>
     btn.addEventListener("click", () => setBiView(btn.dataset.biView))
   );

@@ -3,7 +3,7 @@
 A demo "operations cockpit" for a small business. You load the company's data (orders,
 purchases, stock, customers, suppliers, staff, opening balances), and the app lets you:
 
-1. **See it** — KPI dashboard and editable tables.
+1. **See it** — KPI dashboard and the imported tables (read-only).
 2. **See where work is stuck** — every order is placed on a step of its business process
    (order-to-cash, procure-to-pay), so you can see queues and bottlenecks per step.
 3. **Try changes safely** — run "what if we add one warehouse worker?" simulations on a copy of
@@ -13,13 +13,13 @@ purchases, stock, customers, suppliers, staff, opening balances), and the app le
 ## How it fits together
 
 ```text
- CSV files ──► ingest/ (validate) ──► db/ (SQLite) ──► frozen DataSnapshot
+ CSV files ──► db/ingest/ (validate) ──► SQLite ──► db/snapshots ──► frozen DataSnapshot
                                                             │
              ┌──────────────────────┬───────────────────────┼─────────────────────────┐
              ▼                      ▼                       ▼                         ▼
-   domain/snapshot_tables   domain/operation_model   domain/simulation/       agent/ (LLM + 4 tools)
-   domain/business_metrics  (orders on YAML steps)   (SimPy what-if runs)     reads the same tables,
-   (rows + KPIs)                                                              metrics and simulator
+   domain/snapshot/         domain/analytics/        domain/simulation/       agent/ (LLM + 4 tools)
+   (8 tables)               (operation model, KPIs,  (SimPy what-if runs)     reads the same tables,
+                             AI data catalog)                                 metrics and simulator
              │                      │                       │                         │
              └──────────────────────┴───────────┬───────────┴─────────────────────────┘
                                                 ▼
@@ -29,8 +29,11 @@ purchases, stock, customers, suppliers, staff, opening balances), and the app le
 The one rule everything follows: **the database is the company's state; everyone else reads a
 snapshot of it.**
 
-- Only two things write the business tables: CSV import (`StateStore.import_csv`) and row edits
-  in the UI (`TableManager`). Each write publishes a new frozen `DataSnapshot`.
+- Only one thing writes the business tables: importing a whole dataset (all 8 CSV files,
+  `db/ingest/importer.py`). The files are validated together and replace the tables in one
+  transaction, or nothing changes. Each import publishes a new frozen `DataSnapshot`.
+- There is no row editing. The workflow is **import → analyse**; "what if" changes happen only
+  inside a simulation, on a copy.
 - Pages, simulations and AI tools only ever get a `DataSnapshot` (AI tools get a
   `load_snapshot(id)` function, not the store). They cannot change real data, and
   `tests/unit/test_architecture_boundaries.py` fails if `agent/` imports the write side.
@@ -41,8 +44,8 @@ snapshot of it.**
 
 | Tab | What you see | Backed by |
 | :--- | :--- | :--- |
-| 01 Data & BI | KPIs, charts, the 8 tables (edit rows, replace CSVs, add custom tables) | `api/views/dashboard.py`, `api/views/data_explorer.py`, `db/table_manager.py` |
-| 02 Process Model | Each process step with its queue, blocked orders, staff load, stock gates | `domain/operation_model.py` + `domain/process_definitions/*.yaml` |
+| 01 Data & BI | KPIs, charts, the 8 imported tables (read-only); import a dataset or load a demo | `api/views/dashboard.py`, `api/views/data_explorer.py`, `db/ingest/importer.py` |
+| 02 Process Model | Each process step with its queue, blocked orders, staff load, stock gates | `domain/analytics/operation_model.py` + `domain/process/yaml/processes/*.yaml` |
 | 03 Scenario Lab | Baseline vs. changed scenario, step-by-step trace with accounting entries | `domain/simulation/`, `db/simulation_store.py` |
 | 04 AI Insights | Chat with streamed answers and clickable evidence | `agent/`, `api/routes/agent.py` |
 
@@ -51,16 +54,23 @@ snapshot of it.**
 ```text
 src/
 ├── domain/      Pure business logic, no database, no web, no LLM
-│   ├── snapshot_models.py      DataSnapshot (the frozen view everything reads)
-│   ├── snapshot_tables.py      snapshot → the 8 canonical tables (single source of rows)
-│   ├── business_metrics.py     KPI definitions (sales summary, stock risk, balances)
-│   ├── order_status.py         CSV order status → process step
-│   ├── process_definitions/    order_to_cash.yaml, procure_to_pay.yaml
-│   ├── operation_model.py      orders placed on process steps → queues and bottlenecks
-│   └── simulation/             SimPy engine that replays the YAML processes
-├── ingest/      CSV inspection and row validation
-├── db/          SQLite tables, StateStore (import + snapshots), TableManager (UI edits),
-│                SimulationService, SQLRuntimeStore (agent run history + tool audit)
+│   ├── model_types.py, serialization.py   shared types; canonical JSON / hashing / parsing
+│   ├── snapshot/     models.py (DataSnapshot, the frozen view everything reads)
+│   │                 tables.py (snapshot → the 8 canonical tables)
+│   ├── process/      yaml/processes/ (order_to_cash, procure_to_pay), yaml/objects/,
+│   │                 definitions.py (YAML schema), catalog.py (load → RuntimeProcessCatalog),
+│   │                 object_schema.py (YAML field checks), order_status.py (CSV status → step)
+│   ├── analytics/    operation_model.py (orders on steps → queues, bottlenecks),
+│   │                 metrics.py (KPIs), catalog.py + query.py (what the AI can query)
+│   └── simulation/   engine.py (SimPy), state.py (working copy), scenarios.py, models.py
+├── db/          Everything that touches SQLite
+│   ├── engine.py               connection, schema, migrations (+ migrations/, alembic.ini)
+│   ├── tables/                 ORM tables by writer: business, snapshots, simulation, agent
+│   ├── ingest/                 the only write side: contract.py (the 8 files and their
+│   │                           columns), csv_validation.py, importer.py (dataset → tables)
+│   ├── snapshots.py            read side: SnapshotStore publishes / loads DataSnapshots
+│   ├── simulation_store.py     Scenario Lab sessions and run results
+│   └── agent_store.py          AI run history and tool-call audit
 ├── agent/       The AI assistant (see "The AI assistant" below)
 ├── api/         FastAPI app: context.py (wiring), routes/, views/ (read-only page payloads)
 └── cli/         `app serve | seed | migrate`
@@ -82,10 +92,10 @@ input_guard → prepare_context → call_model ⇄ execute_tools → guard_tool_
 
 - **Tools** (`agent/tools/reference/`):
   - `inspect_snapshot`: headline KPIs and bottlenecks.
-  - `describe_tables`: the data catalog (`domain/data_catalog.py`). It covers the 8 imported
+  - `describe_tables`: the data catalog (`domain/analytics/catalog.py`). It covers the 8 imported
     tables plus 4 views computed by the operation model (`process_orders`, `process_steps`,
     `resource_pools`, `stock_positions`), with column meanings, value ranges and relations.
-  - `query_snapshot_records`: one structured query (`domain/dataset_query.py`) over one
+  - `query_snapshot_records`: one structured query (`domain/analytics/query.py`) over one
     dataset. It can filter, follow a relation (`expand`), group (optionally by day/week/month),
     aggregate (count/sum/avg/min/max), sort and page. It is a JSON query, not SQL, so it can
     only read the snapshot.
@@ -118,7 +128,7 @@ Tabs 01–03 work without an LLM key.
 | `OPENAI_FALLBACK_MODEL`, `OPENAI_FALLBACK_BASE_URL`, `OPENAI_FALLBACK_API_KEY` | unset | Used automatically if the primary fails |
 | `BC_VALIDATE_LLM_ON_STARTUP` | `1` | Probe `/models` once at startup |
 | `BC_DB_PATH`, `BC_DEMO_DATA_DIR` | `.local/state.db`, `datasets/adventureworks_demo` | Database file and initial dataset |
-| `BC_UPLOAD_TOKEN` | unset | If set, table edits require an `X-Upload-Token` header |
+| `BC_UPLOAD_TOKEN` | unset | If set, dataset imports require an `X-Upload-Token` header; if unset, imports work only when serving on localhost |
 
 ## Checks
 

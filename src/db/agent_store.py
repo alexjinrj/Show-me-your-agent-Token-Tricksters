@@ -12,15 +12,11 @@ from sqlalchemy.orm import Session
 
 from agent.state import EvidenceDigest, TurnRecord
 from agent.tools.contracts import RuntimeToolResult
-from db.models import (
-    AgentRunRow,
-    SimulationRunRow,
-    SimulationSessionRow,
-    ToolCallAuditRow,
-)
+from db.tables.agent import AgentRunRow, ToolCallAuditRow
+from db.tables.simulation import SimulationRunRow, SimulationSessionRow
 
 
-class SQLRuntimeStore:
+class AgentStore:
     """Persist Agent runs, multi-turn EvidenceDigests, snapshot scope, and tool audits."""
 
     def __init__(self, engine: Engine) -> None:

@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Any
 
 from domain.serialization import parse_datetime
-from domain.snapshot_tables import Row
+from domain.snapshot.tables import Row
 
 CLOSED_SALES_STATUSES = frozenset({"paid", "shipped", "cancelled"})
 FULFILLED_SALES_STATUSES = ("paid", "shipped")

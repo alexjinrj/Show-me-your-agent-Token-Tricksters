@@ -2,9 +2,9 @@
 
 Two families of datasets, both computed from one ``DataSnapshot``:
 
-* the 8 canonical tables (``domain.snapshot_tables``) — the data as imported;
-* 4 operation-model views (``domain.operation_model``) — orders placed on their process step,
-  already joined with party, item, step, resource and blocking reason.
+* the 8 canonical tables (``domain.snapshot.tables``) — the data as imported;
+* 4 operation-model views (``domain.analytics.operation_model``) — orders placed on their
+  process step, already joined with party, item, step, resource and blocking reason.
 
 ``describe_tables`` shows this catalog to the model; ``query_snapshot_records`` reads it.
 ``tests/unit/test_data_catalog.py`` checks that the declared columns match the real rows.
@@ -16,11 +16,11 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, Literal, cast, get_args
 
-from domain.operation_model import OperationModel
+from domain.analytics.operation_model import OperationModel
+from domain.process.catalog import RuntimeProcessCatalog
 from domain.serialization import to_decimal
-from domain.simulation.process_runtime import RuntimeProcessCatalog
-from domain.snapshot_models import DataSnapshot
-from domain.snapshot_tables import TABLE_NAMES, Row, TableName, build_tables
+from domain.snapshot.models import DataSnapshot
+from domain.snapshot.tables import TABLE_NAMES, Row, TableName, build_tables
 
 ColumnType = Literal["string", "decimal", "integer", "boolean", "datetime"]
 OperationViewName = Literal["process_orders", "process_steps", "resource_pools", "stock_positions"]

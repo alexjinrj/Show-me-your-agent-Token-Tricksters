@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from domain.processes import ProcessDefinition
-from domain.simulation.process_runtime import RuntimeProcessCatalog
+from domain.process.catalog import RuntimeProcessCatalog
+from domain.process.definitions import ProcessDefinition
 
 
 def process_graph(definition: ProcessDefinition) -> dict[str, Any]:

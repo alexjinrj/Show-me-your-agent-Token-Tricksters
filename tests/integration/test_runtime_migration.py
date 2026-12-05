@@ -6,8 +6,8 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect
 
-from db.database import make_engine, sqlite_url
-from db.models import AgentRunRow
+from db.engine import make_engine, sqlite_url
+from db.tables.agent import AgentRunRow
 
 
 def test_agent_runs_migration_on_pre_runtime_database(tmp_path: Path) -> None:

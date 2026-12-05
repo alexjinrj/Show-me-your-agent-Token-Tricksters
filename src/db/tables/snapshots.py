@@ -1,3 +1,5 @@
+"""Published DataSnapshots: one header row plus one row per record, never updated."""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -6,7 +8,7 @@ from typing import Any
 from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from db.orm_base import Base
+from db.tables.base import Base
 
 
 class StateSnapshotRow(Base):

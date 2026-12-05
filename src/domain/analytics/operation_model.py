@@ -14,11 +14,11 @@ from decimal import Decimal
 from typing import Any, Literal, cast
 
 from domain.model_types import ProcessId
-from domain.processes import ProcessDefinition, ProcessNodeDefinition
+from domain.process.catalog import RuntimeProcessCatalog
+from domain.process.definitions import ProcessDefinition, ProcessNodeDefinition
 from domain.serialization import canonical_data, parse_datetime, to_decimal
-from domain.simulation.process_runtime import RuntimeProcessCatalog
-from domain.snapshot_models import DataSnapshot
-from domain.snapshot_tables import records_of
+from domain.snapshot.models import DataSnapshot
+from domain.snapshot.tables import records_of
 
 StepStatus = Literal["completed", "queued", "blocked", "upcoming"]
 WorkloadStatus = Literal["blocked", "bottleneck", "active", "flowing", "idle"]

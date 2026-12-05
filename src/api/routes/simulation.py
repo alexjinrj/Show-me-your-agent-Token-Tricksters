@@ -17,12 +17,12 @@ from api.schemas import (
     RunSpec,
     SessionCreateRequest,
 )
+from domain.simulation.models import ScenarioEvent, SimulationRunResult, SimulationSession
 from domain.simulation.scenarios import (
     expedited_supplier_delivery,
     warehouse_capacity_increase,
 )
-from domain.simulation_models import ScenarioEvent, SimulationRunResult, SimulationSession
-from domain.snapshot_models import snapshot_fingerprint
+from domain.snapshot.models import snapshot_fingerprint
 
 # ---------------------------------------------------------------------------
 # Routers & Shared Dependencies

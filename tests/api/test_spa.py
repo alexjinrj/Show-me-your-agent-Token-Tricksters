@@ -73,6 +73,6 @@ def test_index_has_four_core_pages_and_separated_scenario_lab() -> None:
     assert 'data-page="accounting"' not in index
     assert 'id="overview-order-status"' in index
     assert 'id="overview-inventory-risk"' in index
-    assert 'id="custom-table-dialog"' in index
-    assert 'id="replace-table-dialog"' in index
-    assert 'id="row-editor-dialog"' in index
+    assert 'id="import-dataset-dialog"' in index
+    for removed in ("custom-table-dialog", "replace-table-dialog", "row-editor-dialog"):
+        assert f'id="{removed}"' not in index

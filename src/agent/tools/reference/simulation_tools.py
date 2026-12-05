@@ -9,12 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from agent.tools.contracts import ToolExecutionContext, ToolSpec
 from db.simulation_store import SimulationService
 from domain.serialization import canonical_data
+from domain.simulation.models import ScenarioEvent
 from domain.simulation.scenarios import (
     expedited_supplier_delivery,
     warehouse_capacity_increase,
 )
-from domain.simulation_models import ScenarioEvent
-from domain.snapshot_models import DataSnapshot, SnapshotLoader, snapshot_fingerprint
+from domain.snapshot.models import DataSnapshot, SnapshotLoader, snapshot_fingerprint
 
 
 class WhatIfSimulationInput(BaseModel):

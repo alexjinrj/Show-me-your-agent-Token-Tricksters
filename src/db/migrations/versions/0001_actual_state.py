@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from alembic import op
 
-from db.models import Base
+from db.tables import Base
 
 revision = "0001_actual_state"
 down_revision = None

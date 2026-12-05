@@ -6,23 +6,25 @@ from pathlib import Path
 
 import pytest
 
-from domain.data_catalog import DATASET_NAMES, DATASETS, RELATIONS, DatasetSource
-from domain.dataset_query import DatasetQuery, run_query
-from domain.simulation.process_runtime import load_runtime_process_catalog
+from domain.analytics.catalog import DATASET_NAMES, DATASETS, RELATIONS, DatasetSource
+from domain.analytics.query import DatasetQuery, run_query
+from domain.process.catalog import load_runtime_process_catalog
 
 DATA_ROOT = Path(__file__).parents[2] / "datasets"
 
 
 @cache
 def _source(dataset: str) -> DatasetSource:
-    from db.database import create_schema, make_engine
-    from db.store import StateStore, seed_dataset
+    from db.engine import create_schema, make_engine
+    from db.ingest.importer import seed_dataset
+    from db.snapshots import SnapshotStore
 
     engine = make_engine()
     create_schema(engine)
-    store = StateStore(engine, source_system="test")
-    meta = seed_dataset(store, DATA_ROOT / dataset)
-    return DatasetSource(store.load_snapshot(meta.snapshot_id), load_runtime_process_catalog())
+    meta = seed_dataset(engine, DATA_ROOT / dataset)
+    return DatasetSource(
+        SnapshotStore(engine).load_snapshot(meta.snapshot_id), load_runtime_process_catalog()
+    )
 
 
 @pytest.mark.parametrize("dataset", ["adventureworks_demo", "synthetic_sme", "northwind_mini"])

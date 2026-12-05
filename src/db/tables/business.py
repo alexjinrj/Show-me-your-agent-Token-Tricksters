@@ -1,3 +1,8 @@
+"""Business tables (the company's current state) and their import lineage.
+
+Written only by ``db.ingest.importer`` (whole-dataset CSV import).
+"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -16,7 +21,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from db.orm_base import Base
+from db.tables.base import Base
 
 
 class SourceFileRow(Base):
@@ -132,4 +137,3 @@ class BusinessObjectRow(LineageMixin, Base):
     quantity: Mapped[Decimal] = mapped_column(Numeric(18, 4))
     priority: Mapped[int] = mapped_column(Integer)
     state_type: Mapped[str] = mapped_column(String(10), default="actual")
-

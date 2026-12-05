@@ -1,15 +1,10 @@
-from db.database import create_schema, make_engine, run_migrations, sqlite_url
-from db.simulation_store import SimulationService
-from db.store import DATASET_FILE_ORDER, StateStore, commit_demo_files, seed_dataset
+"""Everything that touches SQLite.
 
-__all__ = [
-    "DATASET_FILE_ORDER",
-    "SimulationService",
-    "StateStore",
-    "commit_demo_files",
-    "create_schema",
-    "make_engine",
-    "run_migrations",
-    "seed_dataset",
-    "sqlite_url",
-]
+engine.py          connection, schema, migrations
+tables/            ORM table definitions, one module per writer
+ingest/            the write side for business tables: CSV import and UI table edits
+snapshots.py       publish / read DataSnapshots (the read side)
+simulation_store.py, agent_store.py   side records written by Scenario Lab and the AI
+
+Import from the defining module, not from this package.
+"""

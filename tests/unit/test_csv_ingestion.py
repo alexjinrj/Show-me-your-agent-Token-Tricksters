@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from ingest.csv_ingestion import inspect_csv, parse_and_validate, resolve_field_mapping
+from db.ingest.csv_validation import inspect_csv, parse_and_validate, resolve_field_mapping
 
 
 def test_inspection_detects_fixed_mapping(demo_path: Path) -> None:
@@ -26,8 +26,7 @@ def test_invalid_row_is_rejected_atomically(tmp_path: Path) -> None:
 def test_customer_master_needs_no_row_timestamp_or_lineage_columns(tmp_path: Path) -> None:
     source = tmp_path / "customers.csv"
     source.write_text(
-        "Customer Number,Name,Active\n"
-        "C-1,Customer One,true\n",
+        "Customer Number,Name,Active\nC-1,Customer One,true\n",
         encoding="utf-8",
     )
 

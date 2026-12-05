@@ -25,12 +25,12 @@ def imported_roots(package: str) -> set[str]:
 
 
 def test_domain_does_not_depend_on_outer_layers() -> None:
-    forbidden = {"ingest", "db", "agent", "api", "cli"}
+    forbidden = {"db", "agent", "api", "cli"}
     assert imported_roots("domain").isdisjoint(forbidden)
 
 
 def test_core_agent_framework_reaches_business_capabilities_only_through_reference_tools() -> None:
-    forbidden = {"domain", "ingest", "db", "api", "cli"}
+    forbidden = {"domain", "db", "api", "cli"}
     ref_dir = (SOURCE_ROOT / "agent" / "tools" / "reference").resolve()
     core_roots: set[str] = set()
     for path in (SOURCE_ROOT / "agent").rglob("*.py"):
@@ -69,10 +69,11 @@ def _imported_modules(path: Path) -> set[str]:
 def test_agent_cannot_reach_the_business_tables_write_side() -> None:
     """Tools read snapshots through a loader; only import/edit code may write business tables."""
 
-    write_side = {"db.store", "db.table_manager", "db.actual_rows", "ingest", "sqlalchemy"}
+    def is_write_side(module: str) -> bool:
+        return module.startswith(
+            ("db.ingest", "db.tables", "db.engine", "db.snapshots", "sqlalchemy")
+        )
+
     for path in (SOURCE_ROOT / "agent").rglob("*.py"):
-        imported = _imported_modules(path)
-        hits = {
-            m for m in imported if m in write_side or m.split(".")[0] in {"ingest", "sqlalchemy"}
-        }
+        hits = {m for m in _imported_modules(path) if is_write_side(m)}
         assert not hits, f"{path} imports write-side modules {sorted(hits)}"

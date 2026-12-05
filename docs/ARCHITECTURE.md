@@ -11,7 +11,7 @@ covers how a request flows, where each number comes from, and the agent's intern
      seeds the demo dataset if the DB is empty, loads the two process YAMLs, and publishes the
      first `DataSnapshot`;
    - builds one `AgentRuntime` (`api/runtime.py`): registry with `activate_skill` + 4 tools,
-     `ToolExecutor` wired to `SQLRuntimeStore` for scope checks and audit, LLM client from env;
+     `ToolExecutor` wired to `db/agent_store.AgentStore` for scope checks and audit, LLM client from env;
    - optionally probes the LLM `/models` endpoint;
    - on shutdown, closes the LLM HTTP clients.
 
@@ -19,12 +19,12 @@ covers how a request flows, where each number comes from, and the agent's intern
 
 ```text
                      WRITE SIDE (only these change business data)
-CSV ──► ingest.parse_and_validate ──► StateStore.import_csv ──┐
-UI row edit ──► TableManager.upsert_row / delete_row ─────────┤
+8 CSV files ──► db/ingest: csv_validation ──► CsvImporter.import_dataset
+                (all validated first; replaced in one transaction, or nothing)
                                                               ▼
                        SQLite business tables  (= the company's current state)
                                                               │
-                              DemoContext.refresh_base_snapshot()  → StateStore.create_snapshot
+                              DemoContext.refresh_base_snapshot() → SnapshotStore.create_snapshot
                                                               ▼
                        DataSnapshot  (frozen copy, content-hashed, stored by ID)
                                                               │
@@ -36,32 +36,32 @@ UI row edit ──► TableManager.upsert_row / delete_row ───────
 
 | Layer | What it is | Who writes it |
 | :--- | :--- | :--- |
-| Business tables (`db/actual_rows.py`) | Customers, items, stock, orders… the real state | CSV import, UI edits |
-| Snapshots (`state_snapshots`, `snapshot_records`) | Frozen copies, one per publish; old ones stay readable so an agent run or a simulation session can still point at the data it used | `StateStore.create_snapshot` |
-| Side records (`db/runtime_rows.py`) | Simulation sessions/runs/results, agent runs, tool-call audit, custom tables | Scenario Lab, AI runtime, custom-table upload |
+| Business tables (`db/tables/business.py`) | Customers, items, stock, orders… the real state | Dataset import only |
+| Snapshots (`state_snapshots`, `snapshot_records`) | Frozen copies, one per publish; old ones stay readable so an agent run or a simulation session can still point at the data it used | `db/snapshots.SnapshotStore.create_snapshot` |
+| Side records (`db/tables/simulation.py`, `agent.py`) | Simulation sessions/runs/results, agent runs, tool-call audit | Scenario Lab, AI runtime |
 
 Rules that keep this true:
 
-- After any write, `api/routes/data.py` calls `refresh_base_snapshot()`. New page loads and new
+- After an import, `api/routes/data.py` calls `refresh_base_snapshot()`. New page loads and new
   AI turns read the new snapshot; an AI turn already running keeps its own `snapshot_id`.
 - The AI runtime is given `DemoContext.load_snapshot`, a read-only function. `agent/` may not
-  import `db.store`, `db.table_manager`, `ingest` or `sqlalchemy` (architecture test).
+  import `db.ingest`, `db.tables`, `db.engine`, `db.snapshots` or `sqlalchemy` (architecture test).
 - Simulations receive the `DataSnapshot` object. Inside, `domain/simulation/state.py` copies it
   into a mutable `SimulationState` working copy, so the run can change that freely. After the run
   the snapshot is hashed again (`snapshot_fingerprint`), and `actual_state_unchanged` reports
   whether it is still identical.
-- Exception: custom tables (user-uploaded extra tables) are not part of the snapshot. The Data &
-  BI page reads them from the database, and the AI cannot see them.
+- There is no row editing and there are no custom tables. Data changes only by importing a whole
+  dataset again; "what if" changes happen only inside a simulation's working copy.
 
 ## 3. Where each number comes from
 
 | Number | Defined in | Used by |
 | :--- | :--- | :--- |
-| Table rows (8 canonical tables) | `domain/snapshot_tables.build_tables` | Data & BI tables, dashboard, `query_snapshot_records` |
-| What the AI can query: datasets, column meanings, relations | `domain/data_catalog.py` (+ `dataset_query.py` to run a query) | `describe_tables`, `query_snapshot_records` |
-| Order value, backlog, overdue, fulfilment rate | `domain/business_metrics.sales_summary` | Dashboard headline, `inspect_snapshot` |
-| Reorder candidates / stock risk | `domain/business_metrics.inventory_risk` | Dashboard, `inspect_snapshot` |
-| Queues, blocked orders, drain hours, resource load | `domain/operation_model.OperationModel` | Process Model tab, `inspect_snapshot`, the 4 `process_*`/`resource_pools`/`stock_positions` AI datasets |
+| Table rows (8 canonical tables) | `domain/snapshot/tables.build_tables` | Data & BI tables, dashboard, `query_snapshot_records` |
+| What the AI can query: datasets, column meanings, relations | `domain/analytics/catalog.py` (+ `query.py` to run a query) | `describe_tables`, `query_snapshot_records` |
+| Order value, backlog, overdue, fulfilment rate | `domain/analytics/metrics.sales_summary` | Dashboard headline, `inspect_snapshot` |
+| Reorder candidates / stock risk | `domain/analytics/metrics.inventory_risk` | Dashboard, `inspect_snapshot` |
+| Queues, blocked orders, drain hours, resource load | `domain/analytics/operation_model.OperationModel` | Process Model tab, `inspect_snapshot`, the 4 `process_*`/`resource_pools`/`stock_positions` AI datasets |
 | Simulation deltas | `domain/simulation/engine.run_simulation` | Scenario Lab, `run_what_if_simulation` |
 
 If the assistant and the UI ever disagree on a number, the bug is in one of these modules,
@@ -71,7 +71,7 @@ not in the caller.
 
 | Router | Endpoints |
 | :--- | :--- |
-| `routes/data.py` | `GET /api/overview`, `/api/processes`, `/api/v1/operation-model`, `/api/snapshot`; `/api/v1/data/` `tables`, `schemas`, `tables/{id}/template`, `tables/custom`, `tables/{id}/csv`, `tables/{id}/rows[/{key}]`, `reset` |
+| `routes/data.py` | `GET /api/overview`, `/api/processes`, `/api/v1/operation-model`, `/api/snapshot`; `GET /api/v1/data/` `tables`, `schemas`, `tables/{id}/template`; `POST /api/v1/data/import` (8 CSV files), `POST /api/v1/data/import/demo` |
 | `routes/simulation.py` | `POST /api/sessions`, `GET /api/sessions/{id}`, `POST /api/sessions/{id}/events`, `/events/preset`, `/fork`, `/run`, `POST /api/compare` |
 | `routes/agent.py` | `POST /api/assistant`, `POST /api/assistant/stream` (SSE), `GET /api/assistant/runs/{id}`, `GET /api/assistant/status` |
 

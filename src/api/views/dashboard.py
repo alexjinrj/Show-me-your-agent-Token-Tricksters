@@ -6,10 +6,10 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from typing import Any, cast
 
-from domain.business_metrics import balances_by_account, inventory_risk, sales_summary
+from domain.analytics.metrics import balances_by_account, inventory_risk, sales_summary
 from domain.serialization import canonical_data
-from domain.snapshot_models import DataSnapshot
-from domain.snapshot_tables import build_tables, records_of
+from domain.snapshot.models import DataSnapshot
+from domain.snapshot.tables import build_tables, records_of
 
 
 def _serialize(payload: dict[str, Any]) -> dict[str, Any]:

@@ -1,7 +1,7 @@
 """DataSnapshot: the frozen, content-hashed view of the database that every reader uses.
 
-Only ``db.StateStore.create_snapshot`` makes one. Readers (pages, simulations, AI tools)
-get a snapshot or a ``SnapshotLoader`` and never a database handle.
+Only ``db.snapshots.SnapshotStore.create_snapshot`` makes one. Readers (pages, simulations,
+AI tools) get a snapshot or a ``SnapshotLoader`` and never a database handle.
 """
 
 from __future__ import annotations

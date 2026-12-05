@@ -13,9 +13,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from domain.data_catalog import DATASETS, DatasetName, DatasetSource, Relation, relations_of
+from domain.analytics.catalog import DATASETS, DatasetName, DatasetSource, Relation, relations_of
 from domain.serialization import parse_datetime
-from domain.snapshot_tables import Row
+from domain.snapshot.tables import Row
 
 
 class RecordFilter(BaseModel):

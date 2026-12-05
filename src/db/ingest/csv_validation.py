@@ -1,3 +1,5 @@
+"""Parse and validate one CSV file against the import contract (no database access)."""
+
 from __future__ import annotations
 
 import csv
@@ -9,86 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-SOURCE_TYPES: dict[str, tuple[str, ...]] = {
-    "customers": (
-        "customer_number",
-        "name",
-        "active",
-        "business_timestamp",
-        "data_origin",
-        "source_record_id",
-    ),
-    "suppliers": (
-        "supplier_number",
-        "name",
-        "active",
-        "business_timestamp",
-        "data_origin",
-        "source_record_id",
-    ),
-    "items": (
-        "sku",
-        "name",
-        "standard_cost",
-        "list_price",
-        "reorder_point",
-        "active",
-        "business_timestamp",
-        "data_origin",
-        "source_record_id",
-    ),
-    "inventory": (
-        "sku",
-        "warehouse",
-        "quantity",
-        "business_timestamp",
-        "data_origin",
-        "source_record_id",
-    ),
-    "sales_orders": (
-        "order_number",
-        "customer_number",
-        "sku",
-        "quantity",
-        "unit_price",
-        "order_date",
-        "due_date",
-        "status",
-        "priority",
-        "data_origin",
-        "source_record_id",
-    ),
-    "purchase_orders": (
-        "order_number",
-        "supplier_number",
-        "sku",
-        "quantity",
-        "unit_cost",
-        "order_date",
-        "due_date",
-        "status",
-        "priority",
-        "data_origin",
-        "source_record_id",
-    ),
-    "resources": (
-        "resource_type",
-        "process_id",
-        "node_id",
-        "capacity_units",
-        "effective_at",
-        "data_origin",
-        "source_record_id",
-    ),
-    "opening_balances": (
-        "account_code",
-        "amount",
-        "currency",
-        "business_timestamp",
-        "data_origin",
-        "source_record_id",
-    ),
-}
+from db.ingest.contract import SOURCE_TYPES
 
 # These fields belong to ingestion lineage rather than the user's business table.
 # They may still be supplied, but the importer can generate them deterministically.
@@ -202,8 +125,7 @@ def inspect_csv(path: str | Path) -> SourceInspection:
         (
             kind
             for kind in SOURCE_TYPES
-            if set(_required_upload_fields(kind))
-            <= set(resolve_field_mapping(columns, kind))
+            if set(_required_upload_fields(kind)) <= set(resolve_field_mapping(columns, kind))
         ),
         None,
     )

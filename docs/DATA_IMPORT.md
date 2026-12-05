@@ -1,13 +1,26 @@
-# CSV data import contract
+# CSV dataset import contract
 
-`StateStore.import_csv(...)` (`src/db/store.py`) is the single Python entry point for a user CSV:
+Business data enters the app one way only: **import a whole dataset** of 8 CSV files.
+There is no row editing, no single-table replacement and no custom tables. The flow is
+import → analyse; "what if" changes happen only inside a simulation, on a copy.
+
+`CsvImporter.import_dataset(...)` (`src/db/ingest/importer.py`) is the single entry point:
 
 ```text
-inspect -> resolve fields -> validate all rows -> stage -> atomic SQL commit
+for each of the 8 files: inspect -> resolve fields -> validate all rows
+if any file is invalid: stop, nothing is written
+else, in ONE transaction: clear the business tables -> commit the 8 files in order
+                          (a cross-file problem, e.g. an order for an unknown SKU, rolls back all)
+then: publish a new immutable DataSnapshot
 ```
 
-The import is rejected as a whole when validation fails. Repeating the same valid upload is
-idempotent.
+The 8 files (`db/ingest/contract.py: DATASET_FILE_ORDER`): `customers`, `suppliers`, `items`,
+`inventory`, `sales_orders`, `purchase_orders`, `resources`, `opening_balances`. Required and
+optional columns per file are returned by `GET /api/v1/data/schemas`, and an empty template per
+file by `GET /api/v1/data/tables/{id}/template`.
+
+Single-table replacement may come later; it needs a reconciliation step (checking the new table
+against the other 7), so it is deliberately not offered now.
 
 ## Time semantics
 
@@ -33,54 +46,40 @@ Matching is deterministic:
 
 The mapping direction is always `canonical_field -> uploaded_column`. An optional LLM mapping
 assistant may propose a mapping in the future, but its proposal must still pass the same
-deterministic validation before anything reaches Enterprise State.
+deterministic validation before anything reaches the business tables.
 
 ## Python example
 
 ```python
-result = store.import_csv(
-    "customer-upload.csv",
-    source_type="customers",
-    mapping_version="customer-upload-v1",
-    field_mapping={
-        "customer_number": "Customer ID",
-        "name": "Customer Label",
-        "active": "Enabled",
+from db.ingest.contract import DATASET_FILE_ORDER
+from db.ingest.importer import CsvImporter
+
+importer = CsvImporter(engine, source_system="my-erp")
+result = importer.import_dataset(
+    {name: Path(f"export/{name}.csv") for name in DATASET_FILE_ORDER},
+    field_mappings={
+        "customers": {"customer_number": "Customer ID", "name": "Customer Label"},
     },
 )
+# {"imported": bool, "batch_id": ..., "files": {name: {valid, row_count, issues, ignored_columns}}}
 ```
 
-The result exposes the resolved source type, applied field mapping, ignored columns, validation
-report, ingestion run ID, and commit/idempotency status.
-
-## Browser and HTTP workflow
-
-The web interface uses the same importer through two endpoints:
+## HTTP workflow
 
 ```text
-GET  /api/v1/data/uploads/status
-POST /api/v1/data/uploads/inspect
-POST /api/v1/data/uploads/commit
+POST /api/v1/data/import         {"files": {"customers": "<csv text>", ... all 8 ...},
+                                  "data_origin": "source"}
+POST /api/v1/data/import/demo    {"dataset": "adventureworks_demo" | "synthetic_sme" | "northwind_mini"}
 ```
 
-`inspect` accepts the CSV content but writes it only to a temporary file for deterministic
-inspection. It never changes Actual State. `commit` runs whole-file validation and requires the
-`X-Upload-Token` header to match the backend-only `BC_UPLOAD_TOKEN` environment variable. If the
-variable is absent, commit is disabled. Do not place this token in source code, `.env.example`,
-browser storage or Git.
+Both endpoints return `{"result": {...per-file report...}, "snapshot": {...} | null}`. A missing or
+unknown file name is a 422; an invalid file returns `imported: false` with the issues and changes
+nothing.
 
-Both POST endpoints accept this JSON shape:
+Authorization: if the backend-only `BC_UPLOAD_TOKEN` environment variable is set, the request must
+carry a matching `X-Upload-Token` header. If it is not set, imports are allowed only when the
+server listens on localhost. Do not place this token in source code, `.env.example`, browser
+storage or Git.
 
-```json
-{
-  "filename": "customers.csv",
-  "csv_text": "customer_number,name,active\nC-100,Example Ltd,true\n",
-  "source_type": "customers",
-  "mapping_version": "browser-upload-v1",
-  "data_origin": "source"
-}
-```
-
-`source_type` may be omitted for inspection when the filename and columns are sufficient for
-detection. A successful committed import publishes a refreshed immutable snapshot and rebuilds
-the Agent Runtime so subsequent module and tool calls use the new Actual State.
+A successful import publishes a new snapshot; new page loads and new AI turns read it, while an AI
+turn already running keeps the snapshot it started with.

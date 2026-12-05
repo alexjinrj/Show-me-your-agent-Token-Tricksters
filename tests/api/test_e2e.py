@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from api.context import DemoContext
 from api.settings import Settings
-from domain.snapshot_models import DataSnapshot
+from domain.snapshot.models import DataSnapshot
 
 
 def test_full_demo_flow(client: TestClient) -> None:

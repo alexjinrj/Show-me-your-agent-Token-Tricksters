@@ -2,22 +2,22 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy import Engine
 
 from api.settings import Settings
-from db.database import create_schema, make_engine, sqlite_url
+from db.engine import create_schema, make_engine, sqlite_url
+from db.ingest.importer import seed_dataset
 from db.simulation_store import SimulationService
-from db.store import DATASET_FILE_ORDER, StateStore, seed_dataset
-from domain.simulation.process_runtime import (
+from db.snapshots import SnapshotStore
+from domain.process.catalog import (
     RuntimeProcessCatalog,
     load_runtime_process_catalog,
 )
-from domain.snapshot_models import DataSnapshot, SnapshotMeta
+from domain.snapshot.models import DataSnapshot, SnapshotMeta
 
-ORDER = DATASET_FILE_ORDER
 COMPANY_ID = "SG-SME-001"
 _COUNT_LABELS = {
     "customer": "customers",
@@ -33,9 +33,10 @@ _COUNT_LABELS = {
 class DemoContext:
     """Wires the database to its readers.
 
-    Write side: ``store`` (CSV import) and ``db.table_manager.TableManager`` (row edits)
-    change the business tables; after each write the route calls ``refresh_base_snapshot``.
-    Read side: everyone else gets ``base_snapshot()`` or ``load_snapshot`` — a frozen copy.
+    Write side: only ``db.ingest.importer`` changes the business tables, by importing a whole
+    dataset; the import route then calls ``refresh_base_snapshot``.
+    Read side: ``snapshots`` publishes and reads frozen copies; everyone else gets
+    ``base_snapshot()`` or ``load_snapshot``.
     """
 
     def __init__(
@@ -47,7 +48,7 @@ class DemoContext:
     ) -> None:
         self.engine = engine
         self.base_snapshot_id = base_snapshot_id
-        self.store = StateStore(engine, source_system="microsoft-adventureworks-demo")
+        self.snapshots = SnapshotStore(engine)
         self.simulations = SimulationService(engine)
         self.process_catalog = process_catalog
         self.source_manifest = source_manifest
@@ -56,9 +57,10 @@ class DemoContext:
     def bootstrap(cls, settings: Settings) -> DemoContext:
         engine = make_engine(sqlite_url(settings.db_path))
         create_schema(engine)
-        store = StateStore(engine, source_system="microsoft-adventureworks-demo")
         root = Path(settings.demo_data_dir)
-        meta = seed_dataset(store, root, as_of=None, company_id=COMPANY_ID)
+        meta = seed_dataset(
+            engine, root, company_id=COMPANY_ID, source_system="microsoft-adventureworks-demo"
+        )
         return cls(
             engine,
             meta.snapshot_id,
@@ -69,24 +71,21 @@ class DemoContext:
     def base_snapshot(self) -> DataSnapshot:
         """The current published snapshot (what pages and new AI turns read)."""
 
-        return self.store.load_snapshot(self.base_snapshot_id)
+        return self.snapshots.load_snapshot(self.base_snapshot_id)
 
     def load_snapshot(self, snapshot_id: str) -> DataSnapshot:
         """Read-only access to any published snapshot; this is all AI tools receive."""
 
-        return self.store.load_snapshot(snapshot_id)
+        return self.snapshots.load_snapshot(snapshot_id)
 
     def base_manifest(self) -> SnapshotMeta:
         return self.base_snapshot().manifest
 
     def refresh_base_snapshot(self, as_of: datetime | None = None) -> SnapshotMeta:
-        """Publish newly imported or edited rows as a fresh immutable DataSnapshot."""
+        """Publish the business tables as a fresh snapshot (as of the latest business time)."""
 
-        target_as_of = as_of or max(
-            self.store.latest_business_timestamp(),
-            datetime.now(UTC),
-        )
-        meta = self.store.create_snapshot(target_as_of, company_id=COMPANY_ID)
+        target_as_of = as_of or self.snapshots.latest_business_timestamp()
+        meta = self.snapshots.create_snapshot(target_as_of, company_id=COMPANY_ID)
         self.base_snapshot_id = meta.snapshot_id
         return meta
 
