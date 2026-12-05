@@ -6,6 +6,9 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from api.app import create_app
+from api.settings import Settings
+
 DATASETS = Path(__file__).parents[2] / "datasets"
 
 
@@ -115,3 +118,22 @@ def test_row_editing_and_custom_tables_are_gone(client: TestClient) -> None:
         assert getattr(client, method)(path).status_code in {404, 405}, path
     tables = client.get("/api/v1/data/tables").json()["tables"]
     assert all("editable" not in table and "is_custom" not in table for table in tables)
+
+
+def test_imported_dataset_survives_a_restart(settings: Settings) -> None:
+    """The database, not the demo folder, says which dataset is loaded."""
+
+    with TestClient(create_app(settings)) as client:
+        response = client.post("/api/v1/data/import", json={"files": _files("northwind_mini")})
+        assert response.json()["result"]["imported"] is True
+        before = client.get("/api/snapshot").json()
+
+    with TestClient(create_app(settings)) as client:  # restart on the same database file
+        after = client.get("/api/snapshot").json()
+        tables = client.get("/api/v1/data/tables").json()
+
+    assert after["source_manifest"]["dataset"] == "Uploaded dataset"
+    assert after["source_manifest"]["batch_id"] == before["source_manifest"]["batch_id"]
+    assert after["counts"]["business_objects"] == 14
+    assert after["manifest"]["content_hash"] == before["manifest"]["content_hash"]
+    assert tables["dataset_name"] == "Uploaded dataset"

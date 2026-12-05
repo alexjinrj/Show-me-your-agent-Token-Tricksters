@@ -30,6 +30,10 @@ from pydantic import SecretStr
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_LLM_TIMEOUT_SECONDS = 120.0
+# The OpenAI SDK retries 408/409/429/5xx and connection errors with exponential backoff
+# (about 0.5s, 1s, ...). Gateways return a transient 503 when busy; one retry usually succeeds.
+# A streamed reply is only retried before its first token arrives.
+LLM_MAX_RETRIES = 2
 
 logger = logging.getLogger("business_coordinator.llm")
 
@@ -225,7 +229,7 @@ class OpenAIClient:
             api_key=SecretStr(self.api_key),
             base_url=self._sdk_base_url,
             timeout=timeout_seconds,
-            max_retries=0,
+            max_retries=LLM_MAX_RETRIES,
             max_completion_tokens=2048,
             http_client=self._http_client,
         )

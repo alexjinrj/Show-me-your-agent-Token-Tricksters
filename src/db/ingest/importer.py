@@ -3,14 +3,16 @@
 ``CsvImporter.import_dataset`` replaces the whole dataset from 8 files, all or nothing:
 map columns → validate every file (``csv_validation``) → stage ingestion runs →
 one transaction clears the business tables and commits every row with lineage.
-``seed_dataset`` loads a demo dataset on first start; ``import_demo_dataset`` switches to one.
+The same transaction records a ``dataset_imports`` row (which dataset is loaded), so the label
+survives a restart. ``seed_dataset`` loads a demo dataset into an empty database on first start;
+``import_demo_dataset`` switches to one.
 """
 
 from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -34,6 +36,7 @@ from db.tables.business import (
     BusinessEventRow,
     BusinessObjectRow,
     CustomerRow,
+    DatasetImportRow,
     IngestionRunRow,
     InventoryPositionRow,
     ItemRow,
@@ -141,12 +144,15 @@ class CsvImporter:
         field_mappings: Mapping[str, dict[str, str]] | None = None,
         default_data_origin: str = "source",
         default_business_timestamp: str | None = None,
+        manifest: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Replace the whole business dataset with 8 CSV files, all or nothing.
 
         1. Every file is mapped and validated first; if any is invalid nothing is written.
-        2. One transaction clears the business tables and commits all 8 files in order.
-           A cross-file problem (e.g. an order for an unknown SKU) rolls everything back.
+        2. One transaction clears the business tables, commits all 8 files in order and
+           records the import (``manifest`` describes the dataset; ``manifest["dataset"]`` is
+           its display name). A cross-file problem (e.g. an order for an unknown SKU) rolls
+           everything back.
         """
 
         missing = [name for name in DATASET_FILE_ORDER if name not in files]
@@ -188,11 +194,18 @@ class CsvImporter:
                 session.execute(delete(table))
             for name in DATASET_FILE_ORDER:
                 self._commit_run(session, runs[name], f"dataset:{batch_id}:{name}")
+            record = dict(manifest or {})
+            session.add(
+                DatasetImportRow(
+                    id=batch_id,
+                    dataset=str(record.get("dataset") or "Imported dataset"),
+                    source_system=self.source_system,
+                    manifest=json.loads(canonical_json(record)),
+                    row_counts={name: item["row_count"] for name, item in report.items()},
+                    imported_at=to_storage_time(datetime.now(UTC)),
+                )
+            )
         return {"imported": True, "batch_id": batch_id, "files": report}
-
-    def commit_ingestion(self, validated_run_id: str, idempotency_key: str) -> dict[str, Any]:
-        with Session(self.engine) as session, session.begin():
-            return self._commit_run(session, validated_run_id, idempotency_key)
 
     def _commit_run(
         self, session: Session, validated_run_id: str, idempotency_key: str
@@ -224,23 +237,6 @@ class CsvImporter:
             "duplicate": False,
             "row_count": len(run.staged_rows),
         }
-
-    def has_committed_ingestion(self, source_type: str, mapping_version: str) -> bool:
-        """Check whether a versioned source contract has already populated Actual State."""
-
-        with Session(self.engine) as session:
-            return (
-                session.scalar(
-                    select(func.count())
-                    .select_from(IngestionRunRow)
-                    .where(
-                        IngestionRunRow.source_type == source_type,
-                        IngestionRunRow.mapping_version == mapping_version,
-                        IngestionRunRow.committed_at.is_not(None),
-                    )
-                )
-                or 0
-            ) > 0
 
     def _lineage(
         self, run: IngestionRunRow, source: SourceFileRow, row: dict[str, Any], now: datetime
@@ -435,28 +431,6 @@ class CsvImporter:
         )
 
 
-def commit_demo_files(service: CsvImporter, files: Iterable[tuple[str, Path]]) -> None:
-    file_list = list(files)
-    default_business_timestamp: str | None = None
-    if file_list:
-        manifest_path = file_list[0][1].parent / "SOURCE_MANIFEST.json"
-        if manifest_path.exists():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            default_business_timestamp = manifest.get("transform", {}).get("target_as_of")
-    for source_type, path in file_list:
-        if service.has_committed_ingestion(source_type, "adventureworks-v1"):
-            continue
-        run_id, report = service.validate_csv(
-            path,
-            source_type,
-            "adventureworks-v1",
-            default_business_timestamp=default_business_timestamp,
-        )
-        if not report.valid:
-            raise ValueError(f"invalid demo file {path}: {report.issues}")
-        service.commit_ingestion(run_id, f"demo:{source_type}:{service.inspect_csv(path).sha256}")
-
-
 def dataset_files(data_dir: Path) -> dict[str, Path]:
     return {name: data_dir / f"{name}.csv" for name in DATASET_FILE_ORDER}
 
@@ -466,16 +440,29 @@ def read_source_manifest(data_dir: Path) -> dict[str, Any]:
     return dict(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else {}
 
 
-def import_demo_dataset(engine: Engine, data_dir: Path) -> dict[str, Any]:
+def import_demo_dataset(
+    engine: Engine, data_dir: Path, *, source_system: str | None = None
+) -> dict[str, Any]:
     """Replace the business tables with one of the bundled demo datasets."""
 
     manifest = read_source_manifest(data_dir)
-    result = CsvImporter(engine, source_system=f"dataset:{data_dir.name}").import_dataset(
+    manifest.setdefault("dataset", data_dir.name)
+    importer = CsvImporter(engine, source_system=source_system or f"dataset:{data_dir.name}")
+    result = importer.import_dataset(
         dataset_files(data_dir),
         mapping_version="adventureworks-v1",
         default_business_timestamp=manifest.get("transform", {}).get("target_as_of"),
+        manifest=manifest,
     )
-    return {**result, "source_manifest": manifest}
+    if not result["imported"]:
+        raise ValueError(f"invalid demo dataset {data_dir}: {result['files']}")
+    return result
+
+
+def has_business_data(engine: Engine) -> bool:
+    with Session(engine) as session:
+        tables = (ItemRow, CustomerRow)
+        return any(session.scalar(select(func.count()).select_from(t)) for t in tables)
 
 
 def seed_dataset(
@@ -484,14 +471,15 @@ def seed_dataset(
     *,
     as_of: datetime | None = None,
     company_id: str = "SG-SME-001",
-    source_system: str = "demo",
+    source_system: str | None = None,
 ) -> SnapshotMeta:
-    """Ingest a canonical 8-file CSV dataset idempotently and publish its first DataSnapshot."""
+    """First start: import ``data_dir`` if the database holds no data yet; then publish a snapshot.
 
-    commit_demo_files(
-        CsvImporter(engine, source_system=source_system),
-        dataset_files(data_dir).items(),
-    )
+    A database that already holds data (from any earlier import) is left as it is.
+    """
+
+    if not has_business_data(engine):
+        import_demo_dataset(engine, data_dir, source_system=source_system)
     snapshots = SnapshotStore(engine)
     resolved_as_of = as_of if as_of is not None else snapshots.latest_business_timestamp()
     return snapshots.create_snapshot(resolved_as_of, company_id=company_id)

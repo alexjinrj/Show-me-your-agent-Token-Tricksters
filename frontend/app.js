@@ -1856,6 +1856,9 @@ function summarizeEvidenceItem(item) {
   if (d.sales_order_count !== undefined) {
     facts.push(`Orders: ${d.sales_order_count} total, ${d.backlog_count ?? 0} in backlog`);
   }
+  if (item.state_type === "external" && Array.isArray(d.sources)) {
+    facts.push(`Web search "${d.query}": ${d.sources.length} public sources (unverified)`);
+  }
   if (d.activated_skill) {
     const unlocked = Array.isArray(d.unlocked_tools) && d.unlocked_tools.length
       ? ` -> unlocked ${d.unlocked_tools.join(", ")}`
@@ -1938,10 +1941,12 @@ function renderEvidencePanel(reply) {
       ? "Error"
       : item.state_type === "simulated"
         ? "Simulated"
-        : "Actual State";
+        : item.state_type === "external"
+          ? "Public Web"
+          : "Actual State";
     const toneClass = item.status === "error"
       ? "tone-bad"
-      : item.state_type === "simulated"
+      : item.state_type === "simulated" || item.state_type === "external"
         ? "tone-warn"
         : "tone-good";
     head.appendChild(el("span", `status-pill ${toneClass}`, scopeLabel));
@@ -1958,7 +1963,7 @@ function renderEvidencePanel(reply) {
     }
 
     // Step 2: External web search sources (preserving safe HTTPS-only anchor verification).
-    if (item.tool_name === "search_public_events") {
+    if (item.state_type === "external") {
       for (const source of item.data?.sources || []) {
         let url;
         try { url = new URL(source.url); } catch { continue; }
@@ -2292,7 +2297,7 @@ const FUNCTION_PAGES = {
   overview: {
     eyebrow: "POWER BI DATA WORKSPACE",
     title: "Data & BI Overview",
-    description: "Inspect uploaded tables, manage rows/schemas, and view business signals.",
+    description: "Inspect the imported tables (read-only) and view business signals.",
   },
   operations: {
     eyebrow: "YAML OPERATION MODEL",

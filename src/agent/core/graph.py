@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from threading import Event
 from time import monotonic, perf_counter
 from typing import Any, cast
@@ -216,6 +217,7 @@ def build_agent_graph(deps: GraphDependencies) -> Any:
     def prepare_context(state: AgentTurnState) -> dict[str, Any]:
         trusted_context = json.dumps(
             {
+                "current_time": datetime.now().astimezone().isoformat(timespec="minutes"),
                 "snapshot_id": state["snapshot_id"],
                 "snapshot_as_of_time": state.get("snapshot_as_of_time"),
                 "snapshot_created_at": state.get("snapshot_created_at"),

@@ -6,29 +6,18 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from db.ingest.importer import CsvImporter, commit_demo_files
+from db.ingest.importer import CsvImporter, import_demo_dataset
 from db.simulation_store import SimulationService
 from db.snapshots import SnapshotStore
 from db.tables.business import BusinessEventRow
 from db.tables.simulation import AccountingImpactRow, SimulationRunRow
 from domain.simulation import warehouse_capacity_increase
 
-ORDER = (
-    "customers",
-    "suppliers",
-    "items",
-    "inventory",
-    "sales_orders",
-    "purchase_orders",
-    "resources",
-    "opening_balances",
-)
-
 
 def test_ingestion_snapshot_fork_and_persisted_run_end_to_end(
     importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path
 ) -> None:
-    commit_demo_files(importer, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
+    import_demo_dataset(importer.engine, demo_path)
     actual_hash = snapshots.actual_state_hash()
     manifest = snapshots.create_snapshot(datetime.fromisoformat("2026-09-12T23:59:00+08:00"))
     bundle = snapshots.load_snapshot(manifest.snapshot_id)

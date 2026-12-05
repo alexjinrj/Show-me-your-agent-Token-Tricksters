@@ -8,7 +8,7 @@ purchases, stock, customers, suppliers, staff, opening balances), and the app le
    (order-to-cash, procure-to-pay), so you can see queues and bottlenecks per step.
 3. **Try changes safely** — run "what if we add one warehouse worker?" simulations on a copy of
    the data and compare against a baseline.
-4. **Ask questions** — an AI assistant answers using the same numbers, through four tools.
+4. **Ask questions** — an AI assistant answers using the same numbers, through read-only tools over the snapshot (plus optional public web search).
 
 ## How it fits together
 
@@ -128,6 +128,7 @@ Tabs 01–03 work without an LLM key.
 | `OPENAI_FALLBACK_MODEL`, `OPENAI_FALLBACK_BASE_URL`, `OPENAI_FALLBACK_API_KEY` | unset | Used automatically if the primary fails |
 | `BC_VALIDATE_LLM_ON_STARTUP` | `1` | Probe `/models` once at startup |
 | `BC_DB_PATH`, `BC_DEMO_DATA_DIR` | `.local/state.db`, `datasets/adventureworks_demo` | Database file and initial dataset |
+| `TAVILY_API_KEY` | unset | If set, the assistant gets a `web_search` tool (public web, cited, marked as external; only the query is sent) |
 | `BC_UPLOAD_TOKEN` | unset | If set, dataset imports require an `X-Upload-Token` header; if unset, imports work only when serving on localhost |
 
 ## Checks

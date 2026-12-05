@@ -8,39 +8,28 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from db.ingest.importer import CsvImporter, commit_demo_files, dataset_files
+from db.ingest.importer import CsvImporter, dataset_files, import_demo_dataset, seed_dataset
 from db.snapshots import SnapshotStore
 from db.tables.business import BusinessEventRow, CustomerRow
 
-ORDER = (
-    "customers",
-    "suppliers",
-    "items",
-    "inventory",
-    "sales_orders",
-    "purchase_orders",
-    "resources",
-    "opening_balances",
-)
-
 
 def seed(importer: CsvImporter, demo_path: Path) -> None:
-    commit_demo_files(importer, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
+    import_demo_dataset(importer.engine, demo_path)
 
 
-def test_rejected_ingestion_creates_no_events(
-    importer: CsvImporter, snapshots: SnapshotStore, tmp_path: Path
+def test_rejected_dataset_writes_nothing(
+    importer: CsvImporter, demo_path: Path, tmp_path: Path
 ) -> None:
-    source = tmp_path / "bad.csv"
-    source.write_text(
+    files = dataset_files(demo_path)
+    files["customers"] = tmp_path / "bad.csv"
+    files["customers"].write_text(
         "customer_number,name,active,business_timestamp,data_origin,source_record_id\n"
         "C-1,Customer,true,not-a-date,source,1\n",
         encoding="utf-8",
     )
-    run_id, report = importer.validate_csv(source, "customers", "v1")
-    assert not report.valid
-    with pytest.raises(ValueError, match="fully validated"):
-        importer.commit_ingestion(run_id, "bad-file")
+    result = importer.import_dataset(files)
+    assert result["imported"] is False
+    assert result["files"]["customers"]["valid"] is False
     with Session(importer.engine) as session:
         assert session.scalar(select(func.count()).select_from(BusinessEventRow)) == 0
         assert session.scalar(select(func.count()).select_from(CustomerRow)) == 0
@@ -101,12 +90,10 @@ def test_demo_ingestion_is_lineage_complete_and_idempotent(
         "business_events": 596,
         "business_objects": 550,
     }
-    path = demo_path / "customers.csv"
-    run_id, report = importer.validate_csv(path, "customers", "adventureworks-v1")
-    assert report.valid
-    key = f"demo:customers:{importer.inspect_csv(path).sha256}"
-    result = importer.commit_ingestion(run_id, key)
-    assert result["duplicate"] is True
+    seed_dataset(importer.engine, demo_path)  # a restart: data already there, nothing re-imported
+    assert snapshots.counts() == counts
+    assert snapshots.current_dataset()["dataset"].startswith("Microsoft AdventureWorks")
+    seed(importer, demo_path)  # importing the same dataset again replaces it, no duplicates
     assert snapshots.counts() == counts
     with Session(importer.engine) as session:
         rows = session.scalars(select(CustomerRow)).all()

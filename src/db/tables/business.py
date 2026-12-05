@@ -48,6 +48,18 @@ class IngestionRunRow(Base):
     committed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class DatasetImportRow(Base):
+    """One row per successful whole-dataset import: which dataset the business tables hold."""
+
+    __tablename__ = "dataset_imports"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # the import batch_id
+    dataset: Mapped[str] = mapped_column(String(255))
+    source_system: Mapped[str] = mapped_column(String(100))
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSON)
+    row_counts: Mapped[dict[str, int]] = mapped_column(JSON)
+    imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class LineageMixin:
     source_system: Mapped[str] = mapped_column(String(100))
     source_file_id: Mapped[str] = mapped_column(ForeignKey("source_files.id"))

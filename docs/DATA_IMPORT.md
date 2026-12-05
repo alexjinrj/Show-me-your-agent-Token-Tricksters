@@ -10,6 +10,7 @@ import → analyse; "what if" changes happen only inside a simulation, on a copy
 for each of the 8 files: inspect -> resolve fields -> validate all rows
 if any file is invalid: stop, nothing is written
 else, in ONE transaction: clear the business tables -> commit the 8 files in order
+                          -> record the import in dataset_imports
                           (a cross-file problem, e.g. an order for an unknown SKU, rolls back all)
 then: publish a new immutable DataSnapshot
 ```
@@ -80,6 +81,10 @@ Authorization: if the backend-only `BC_UPLOAD_TOKEN` environment variable is set
 carry a matching `X-Upload-Token` header. If it is not set, imports are allowed only when the
 server listens on localhost. Do not place this token in source code, `.env.example`, browser
 storage or Git.
+
+The `dataset_imports` row (dataset name, batch ID, row counts, time) is what the app shows as
+the loaded dataset, also after a restart. On first start with an empty database the app imports
+`BC_DEMO_DATA_DIR`; a database that already holds data is never re-seeded.
 
 A successful import publishes a new snapshot; new page loads and new AI turns read it, while an AI
 turn already running keeps the snapshot it started with.

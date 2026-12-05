@@ -287,9 +287,11 @@ test("external evidence links are safe and visibly distinct", async () => {
       evidence: [
         {
           tool_call_id: "ext-1234",
-          tool_name: "search_public_events",
+          tool_name: "web_search",
           status: "ok",
+          state_type: "external",
           data: {
+            query: "orders rise",
             sources: [
               { title: "<img onerror=alert(1)>", url: "https://example.com/source" },
               { title: "Unsafe", url: "javascript:alert(1)" },

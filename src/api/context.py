@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import json
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import Engine
 
@@ -44,29 +44,30 @@ class DemoContext:
         engine: Engine,
         base_snapshot_id: str,
         process_catalog: RuntimeProcessCatalog,
-        source_manifest: dict[str, object],
     ) -> None:
         self.engine = engine
         self.base_snapshot_id = base_snapshot_id
         self.snapshots = SnapshotStore(engine)
         self.simulations = SimulationService(engine)
         self.process_catalog = process_catalog
-        self.source_manifest = source_manifest
 
     @classmethod
     def bootstrap(cls, settings: Settings) -> DemoContext:
         engine = make_engine(sqlite_url(settings.db_path))
         create_schema(engine)
-        root = Path(settings.demo_data_dir)
         meta = seed_dataset(
-            engine, root, company_id=COMPANY_ID, source_system="microsoft-adventureworks-demo"
-        )
-        return cls(
             engine,
-            meta.snapshot_id,
-            load_runtime_process_catalog(settings.config_dir),
-            json.loads((root / "SOURCE_MANIFEST.json").read_text(encoding="utf-8")),
+            Path(settings.demo_data_dir),
+            company_id=COMPANY_ID,
+            source_system="microsoft-adventureworks-demo",
         )
+        return cls(engine, meta.snapshot_id, load_runtime_process_catalog(settings.config_dir))
+
+    @property
+    def source_manifest(self) -> dict[str, Any]:
+        """Which dataset is loaded, as recorded by the last import (read from the database)."""
+
+        return self.snapshots.current_dataset() or {"dataset": "Unknown dataset"}
 
     def base_snapshot(self) -> DataSnapshot:
         """The current published snapshot (what pages and new AI turns read)."""

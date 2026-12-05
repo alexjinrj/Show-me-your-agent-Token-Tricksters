@@ -36,7 +36,7 @@ covers how a request flows, where each number comes from, and the agent's intern
 
 | Layer | What it is | Who writes it |
 | :--- | :--- | :--- |
-| Business tables (`db/tables/business.py`) | Customers, items, stock, orders… the real state | Dataset import only |
+| Business tables (`db/tables/business.py`) | Customers, items, stock, orders… the real state, plus `dataset_imports` (which dataset is loaded, so the label survives a restart) | Dataset import only |
 | Snapshots (`state_snapshots`, `snapshot_records`) | Frozen copies, one per publish; old ones stay readable so an agent run or a simulation session can still point at the data it used | `db/snapshots.SnapshotStore.create_snapshot` |
 | Side records (`db/tables/simulation.py`, `agent.py`) | Simulation sessions/runs/results, agent runs, tool-call audit | Scenario Lab, AI runtime |
 

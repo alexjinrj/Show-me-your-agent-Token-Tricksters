@@ -47,7 +47,7 @@ def _cmd_migrate(args: argparse.Namespace) -> None:
 
     db_path = load_settings().db_path.resolve()
     print(f"Target database: {db_path}")
-    print("Target revision: head (0009_drop_custom_tables)")
+    print("Target revision: head (0010_dataset_imports)")
     if not args.apply:
         print("Preview only. Stop API, back up this database, then rerun with --apply.")
         return

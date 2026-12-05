@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from db.ingest.importer import CsvImporter, commit_demo_files
+from db.ingest.importer import CsvImporter, import_demo_dataset
 from db.snapshots import SnapshotStore
 from domain.simulation import (
     expedited_supplier_delivery,
@@ -19,20 +19,9 @@ from domain.simulation import (
 from domain.simulation.models import ScenarioEvent
 from domain.snapshot.models import DataSnapshot
 
-ORDER = (
-    "customers",
-    "suppliers",
-    "items",
-    "inventory",
-    "sales_orders",
-    "purchase_orders",
-    "resources",
-    "opening_balances",
-)
-
 
 def snapshot(importer: CsvImporter, snapshots: SnapshotStore, demo_path: Path) -> DataSnapshot:
-    commit_demo_files(importer, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
+    import_demo_dataset(importer.engine, demo_path)
     manifest = snapshots.create_snapshot(datetime.fromisoformat("2026-09-12T23:59:00+08:00"))
     return snapshots.load_snapshot(manifest.snapshot_id)
 

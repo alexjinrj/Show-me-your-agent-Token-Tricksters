@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import secrets
 import tempfile
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -60,14 +59,11 @@ def _authorize_import(request: Request, supplied: str | None) -> None:
     )
 
 
-def _publish(
-    context: DemoContext, result: dict[str, Any], manifest: dict[str, Any]
-) -> dict[str, Any]:
+def _publish(context: DemoContext, result: dict[str, Any]) -> dict[str, Any]:
     """After a successful import, publish the new snapshot every reader will see next."""
 
     if not result["imported"]:
         return {"schema_version": "data-import-v1", "result": result, "snapshot": None}
-    context.source_manifest = manifest
     meta = context.refresh_base_snapshot()
     return {
         "schema_version": "data-import-v1",
@@ -193,17 +189,13 @@ def import_dataset(
             files[name].write_text(text, encoding="utf-8")
         try:
             result = CsvImporter(context.engine, source_system="upload").import_dataset(
-                files, default_data_origin=body.data_origin
+                files,
+                default_data_origin=body.data_origin,
+                manifest={"dataset": "Uploaded dataset", "data_origin": body.data_origin},
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-    manifest = {
-        "dataset": "Uploaded dataset",
-        "imported_at": datetime.now(UTC).isoformat(),
-        "batch_id": result["batch_id"],
-        "row_counts": {name: item["row_count"] for name, item in result["files"].items()},
-    }
-    return _publish(context, result, manifest)
+    return _publish(context, result)
 
 
 @tables_router.post("/import/demo")
@@ -223,5 +215,4 @@ def import_demo(
         result = import_demo_dataset(context.engine, data_dir)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    manifest = result.pop("source_manifest")
-    return _publish(context, result, manifest)
+    return _publish(context, result)

@@ -9,7 +9,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 AccessMode = Literal["read", "simulate"]
-StateScope = Literal["actual", "simulated", "control"]
+# external = public web content (web_search): never company state.
+StateScope = Literal["actual", "simulated", "control", "external"]
 
 
 class ToolExecutionContext(BaseModel):

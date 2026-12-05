@@ -20,6 +20,7 @@ from db.tables.business import (
     BusinessEventRow,
     BusinessObjectRow,
     CustomerRow,
+    DatasetImportRow,
     InventoryPositionRow,
     ItemRow,
     ResourceRow,
@@ -228,6 +229,23 @@ class SnapshotStore:
                 for row in rows
             )
         return DataSnapshot(manifest=manifest, records=record_data)
+
+    def current_dataset(self) -> dict[str, Any] | None:
+        """Describe the dataset the business tables hold (the latest import), or None."""
+
+        with Session(self.engine) as session:
+            row = session.scalar(
+                select(DatasetImportRow).order_by(DatasetImportRow.imported_at.desc()).limit(1)
+            )
+            if row is None:
+                return None
+            return {
+                **row.manifest,
+                "dataset": row.dataset,
+                "batch_id": row.id,
+                "imported_at": from_storage_time(row.imported_at).isoformat(),
+                "row_counts": dict(row.row_counts),
+            }
 
     def latest_business_timestamp(self) -> datetime:
         """Return the latest timezone-aware UTC business timestamp across Actual State tables."""
