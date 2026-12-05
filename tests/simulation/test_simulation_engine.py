@@ -7,15 +7,15 @@ from pathlib import Path
 
 import yaml
 
-from core.models import ScenarioEvent, SnapshotBundle
-from core.simulation import (
+from db.store import StateStore, commit_demo_files
+from domain.models import DataSnapshot, ScenarioEvent
+from domain.simulation import (
     expedited_supplier_delivery,
     inventory_replenishment,
     run_simulation,
     snapshot_to_state,
     warehouse_capacity_increase,
 )
-from enterprise_state.service import ActualStateService, commit_demo_files
 
 ORDER = (
     "customers",
@@ -29,13 +29,13 @@ ORDER = (
 )
 
 
-def snapshot(service: ActualStateService, demo_path: Path) -> SnapshotBundle:
+def snapshot(service: StateStore, demo_path: Path) -> DataSnapshot:
     commit_demo_files(service, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
     manifest = service.create_snapshot(datetime.fromisoformat("2026-09-12T23:59:00+08:00"))
     return service.load_snapshot(manifest.snapshot_id)
 
 
-def test_snapshot_adapter_is_deeply_isolated(service: ActualStateService, demo_path: Path) -> None:
+def test_snapshot_adapter_is_deeply_isolated(service: StateStore, demo_path: Path) -> None:
     bundle = snapshot(service, demo_path)
     before = deepcopy(bundle.model_dump(mode="python"))
     state = snapshot_to_state(bundle)
@@ -47,7 +47,7 @@ def test_snapshot_adapter_is_deeply_isolated(service: ActualStateService, demo_p
 
 
 def test_snapshot_adapter_exposes_reusable_object_centric_state(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     state = snapshot_to_state(snapshot(service, demo_path))
     enterprise_state = state.enterprise_state(Decimal("0"))
@@ -59,7 +59,7 @@ def test_snapshot_adapter_exposes_reusable_object_centric_state(
 
 
 def test_reproducibility_and_actual_state_immutability(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     bundle = snapshot(service, demo_path)
     before = service.actual_state_hash()
@@ -80,7 +80,7 @@ def test_reproducibility_and_actual_state_immutability(
 
 
 def test_required_scenarios_are_deterministic_and_traceable(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     bundle = snapshot(service, demo_path)
     baseline = run_simulation(bundle, [], 30, 42)
@@ -96,7 +96,7 @@ def test_required_scenarios_are_deterministic_and_traceable(
 
 
 def test_order_arrival_uses_shared_inventory_and_resources(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     bundle = snapshot(service, demo_path)
     event = ScenarioEvent(
@@ -118,7 +118,7 @@ def test_order_arrival_uses_shared_inventory_and_resources(
 
 
 def test_inventory_replenishment_updates_detached_state_and_accounting(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     bundle = snapshot(service, demo_path)
     actual_state_before = service.actual_state_hash()
@@ -154,7 +154,7 @@ def test_inventory_replenishment_updates_detached_state_and_accounting(
     assert service.actual_state_hash() == actual_state_before
 
 
-def test_every_accounting_impact_balances(service: ActualStateService, demo_path: Path) -> None:
+def test_every_accounting_impact_balances(service: StateStore, demo_path: Path) -> None:
     result = run_simulation(snapshot(service, demo_path), [], 30, 42)
     assert result.accounting_impacts
     for impact in result.accounting_impacts:
@@ -162,7 +162,7 @@ def test_every_accounting_impact_balances(service: ActualStateService, demo_path
 
 
 def test_process_parameter_changes_runtime_without_python_business_logic_changes(
-    service: ActualStateService, demo_path: Path, tmp_path: Path
+    service: StateStore, demo_path: Path, tmp_path: Path
 ) -> None:
     bundle = snapshot(service, demo_path)
     event = ScenarioEvent(
@@ -170,7 +170,7 @@ def test_process_parameter_changes_runtime_without_python_business_logic_changes
         effective_day=Decimal("1"),
         payload={"sku": "TT-R982", "quantity": "1", "order_number": "YAML-DRIVEN"},
     )
-    source = Path(__file__).parents[2] / "src" / "core" / "process_definitions"
+    source = Path(__file__).parents[2] / "src" / "domain" / "process_definitions"
     for name in ("order_to_cash.yaml", "procure_to_pay.yaml"):
         (tmp_path / name).write_text((source / name).read_text(encoding="utf-8"), encoding="utf-8")
     raw = yaml.safe_load((tmp_path / "order_to_cash.yaml").read_text(encoding="utf-8"))

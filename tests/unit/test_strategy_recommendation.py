@@ -1,10 +1,10 @@
 from decimal import Decimal
 
-from core.models import (
-    SimulationMetrics,
-)
-from tools.inventory.recommendation import (
+from agent.tools.inventory.recommendation import (
     select_recommended_strategy,
+)
+from domain.models import (
+    SimulationMetrics,
 )
 
 

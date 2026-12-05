@@ -3,8 +3,8 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from core.simulation import run_simulation
-from enterprise_state.service import ActualStateService, commit_demo_files
+from db.store import StateStore, commit_demo_files
+from domain.simulation import run_simulation
 
 ORDER = (
     "customers",
@@ -19,7 +19,7 @@ ORDER = (
 
 
 def test_actual_enterprise_state_is_queryable_and_directly_simulatable(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     commit_demo_files(service, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
     as_of = datetime.fromisoformat("2026-09-12T23:59:00+08:00")

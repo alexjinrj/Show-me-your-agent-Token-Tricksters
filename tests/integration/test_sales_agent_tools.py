@@ -7,9 +7,9 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from enterprise_state.models import SimulationRunRow, ToolCallAuditRow
-from enterprise_state.service import ActualStateService, commit_demo_files
-from tools.sales import SalesAgentTools
+from agent.tools.sales import SalesAgentTools
+from db.models import SimulationRunRow, ToolCallAuditRow
+from db.store import StateStore, commit_demo_files
 
 ORDER = (
     "customers",
@@ -24,7 +24,7 @@ ORDER = (
 
 
 def test_sales_tools_from_actual_state_through_scenarios(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     commit_demo_files(service, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
     actual_hash = service.actual_state_hash()
@@ -121,7 +121,7 @@ def test_sales_tools_from_actual_state_through_scenarios(
         )
 
 
-def test_tool_guards_and_audit(service: ActualStateService) -> None:
+def test_tool_guards_and_audit(service: StateStore) -> None:
     tools = SalesAgentTools(service.engine)
     invalid = tools.call(
         "get_actual_state_summary", {"snapshot_id": "bad", "sql": "SELECT *"}, agent_case_id="guard"
@@ -135,7 +135,7 @@ def test_tool_guards_and_audit(service: ActualStateService) -> None:
 
 
 def test_order_backlog_upper_level_analysis_is_auditable_and_isolated(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     commit_demo_files(service, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
     actual_hash = service.actual_state_hash()

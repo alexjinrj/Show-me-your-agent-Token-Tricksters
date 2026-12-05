@@ -11,8 +11,11 @@ def test_assistant_disabled_shape(client: TestClient) -> None:
     assert body["status"] == "disabled"
     assert body["enabled"] is False
     assert body["echo"] == "How is fulfilment?"
-    assert "OpenClaw" in body["reply"]
+    assert "OPENAI_API_KEY" in body["reply"]
     assert body["evidence"] == []
+    status = client.get("/api/assistant/status").json()
+    assert status["enabled"] is False
+    assert status["provider"] == "openai"
     assert client.get(f"/api/assistant/runs/{body['agent_run_id']}").json() == body
     # No state mutation: snapshot hash unchanged.
     after = client.get("/api/snapshot").json()["manifest"]["content_hash"]
@@ -50,3 +53,9 @@ def test_assistant_blocks_prompt_injection_before_gateway_or_tools(client: TestC
     assert body["evidence"] == []
     assert body["prompt_security"]["status"] == "blocked"
     assert body["guardrails"]["status"] == "blocked"
+
+
+def test_assistant_status_exposes_health_and_live_snapshot_time(client: TestClient) -> None:
+    status = client.get("/api/assistant/status", params={"verify": "true"}).json()
+    assert status["health"]["status"] == "disabled"
+    assert status["snapshot_as_of_time"]

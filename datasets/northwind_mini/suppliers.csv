@@ -1,0 +1,4 @@
+supplier_number,name,active,business_timestamp,data_origin,source_record_id
+NW-EXOTIC,Exotic Liquids,true,2026-09-12T23:59:00+08:00,derived,1
+NW-TOKYO,Tokyo Traders,true,2026-09-12T23:59:00+08:00,derived,4
+NW-CAJUN,New Orleans Cajun Delights,true,2026-09-12T23:59:00+08:00,derived,2

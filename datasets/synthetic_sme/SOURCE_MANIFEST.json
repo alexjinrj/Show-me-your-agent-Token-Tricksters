@@ -1,0 +1,31 @@
+{
+  "dataset": "SME Digital Hardware Distributor (Synthetic Mock)",
+  "description": "A lightweight, readable 6-customer / 6-SKU test dataset with intentional backlog orders.",
+  "license": "MIT",
+  "row_counts": {
+    "customers": 6,
+    "suppliers": 3,
+    "items": 6,
+    "inventory": 6,
+    "sales_orders": 12,
+    "purchase_orders": 6,
+    "resources": 6,
+    "opening_balances": 6
+  },
+  "source_file_sha256": {
+    "customers": "46babdd4d871c34c41242e5c5dd3e94af05f866771e8a7578a9546d378cb70ca",
+    "suppliers": "dc2ea081f2c8deb3bfeca2f0f2522e1cca346c2c49b6f67b922a66437502b8a5",
+    "items": "4caee0eababb87dd6265488fe2f411d6da5011e48d042fdff0a3443fe026a32c",
+    "inventory": "9dd20ad9cc70d5675785bf19ccd5686d6f4d3a25b79cdab6fe27212a20c76011",
+    "sales_orders": "42249ec8123432f1829da695f0d5b8e427d2356b79effa87a048ab2a51a1554a",
+    "purchase_orders": "b694785f139cb21c31b1477ccf5836a4cd0e914a04764abed6be2bcb4d6e2c46",
+    "resources": "7106b1e3ba0e75dc1fc29fbd06c01d501d2eebb8494b007cb4c470d905026ca0",
+    "opening_balances": "1ab6797a131cb384245525363b7845feb5c24237b53faffcf16e50fadd1f1517"
+  },
+  "transform": {
+    "target_as_of": "2026-09-12T23:59:00+08:00",
+    "target_company": "SG-TECH-001",
+    "target_currency": "SGD",
+    "target_timezone": "Asia/Singapore (+08:00)"
+  }
+}

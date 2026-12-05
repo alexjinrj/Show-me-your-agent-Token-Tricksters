@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>HomeNest Business Coordinator</title>
-    <link rel="stylesheet" href="/styles.css?v=workspace-20260926" />
+    <link rel="stylesheet" href="/styles.css?v=ux-llm-20261204" />
   </head>
   <body>
     <div class="app-shell">
@@ -16,24 +16,24 @@
 
         <p class="nav-label">WORKSPACE</p>
         <nav class="function-nav">
-          <button type="button" data-page-target="overview" aria-label="Overview" title="Overview" class="active" aria-current="page">
-            <span class="nav-icon">01</span><span><b>Overview</b><small>Business health and drill-downs</small></span>
+          <button type="button" data-page-target="overview" aria-label="Data and BI" title="Data & BI" class="active" aria-current="page">
+            <span class="nav-icon">01</span><span><b>Data &amp; BI</b><small>Tables, CRUD &amp; visual KPIs</small></span>
           </button>
-          <button type="button" data-page-target="operations" aria-label="Operations" title="Operations">
-            <span class="nav-icon">02</span><span><b>Operations</b><small>Processes and simulation</small></span>
+          <button type="button" data-page-target="operations" aria-label="Process Model" title="Process Model">
+            <span class="nav-icon">02</span><span><b>Process Model</b><small>OOP queues &amp; simulation</small></span>
           </button>
           <button type="button" data-page-target="assistant" aria-label="AI Insights" title="AI Insights">
-            <span class="nav-icon">03</span><span><b>AI Insights</b><small>Grounded analysis and evidence</small></span>
+            <span class="nav-icon">03</span><span><b>AI Insights</b><small>Grounded analysis &amp; evidence</small></span>
           </button>
         </nav>
 
         <div class="sidebar-note">
-          <b>Human control</b>
-          <p>Review recommendations before action.</p>
+          <b>Read-only snapshot boundary</b>
+          <p>Table edits publish a new DataSnapshot. Simulations and Agent tools never mutate Actual State.</p>
         </div>
         <div class="sidebar-footer">
           <span class="runtime-dot"></span>
-          <div><b>Unified Runtime</b><small>Actual and simulated states</small></div>
+          <div><b>Unified Runtime</b><small>Actual &amp; simulated views</small></div>
         </div>
       </aside>
 
@@ -41,17 +41,16 @@
         <header class="app-header">
           <div class="header-main">
             <div class="page-copy">
-              <p id="page-eyebrow" class="eyebrow">BUSINESS PERFORMANCE</p>
-              <h1 id="page-title">Executive Overview</h1>
-              <p id="page-description" class="subtitle">Key signals across the business.</p>
+              <p id="page-eyebrow" class="eyebrow">POWER BI DATA WORKSPACE</p>
+              <h1 id="page-title">Data &amp; BI Overview</h1>
+              <p id="page-description" class="subtitle">Manage uploaded business tables, custom CSV datasets, and visual KPIs.</p>
             </div>
             <div class="header-actions">
-              <button id="open-data-upload" class="secondary-button" type="button">Upload data</button>
-              <span class="runtime-pill">Unified Agent Runtime</span>
+              <span class="runtime-pill">DataSnapshot View</span>
             </div>
           </div>
           <details class="snapshot-details">
-            <summary>Actual State snapshot and provenance</summary>
+            <summary>DataSnapshot lineage &amp; provenance</summary>
             <div id="snapshot-summary" class="snapshot-summary" aria-live="polite"></div>
           </details>
           <div id="status-message" class="status-message" role="status" aria-live="polite"></div>
@@ -59,12 +58,32 @@
 
         <main class="workspace">
           <section class="page-view active" data-page="overview">
-            <section class="panel hero-panel">
-              <div class="panel-heading">
-                <div><p class="module-kicker">ONE CONTROL VIEW</p><h2>Business priorities</h2></div>
-                <span class="badge">Actual State</span>
+            <div class="bi-toolbar" aria-label="Workspace view controls">
+              <div class="bi-toolbar-left">
+                <span id="bi-dataset-pill" class="bi-dataset-pill">Loading dataset…</span>
+                <span id="bi-total-rows-pill" class="bi-rows-pill">0 rows</span>
+                <div class="dataset-switcher">
+                  <select id="dataset-reset-select" aria-label="Built-in dataset">
+                    <option value="synthetic_sme">synthetic_sme (12 orders)</option>
+                    <option value="northwind_mini">northwind_mini (9 orders)</option>
+                    <option value="adventureworks_demo">adventureworks_demo (500 orders)</option>
+                  </select>
+                  <button id="dataset-reset-btn" class="secondary-button-dark" type="button">Load / Reset</button>
+                </div>
               </div>
-              <p class="section-lead">Review priorities from the shared Actual State.</p>
+              <div id="bi-view-tabs" class="bi-view-tabs" role="tablist" aria-label="Overview display mode">
+                <button type="button" data-bi-view="both" class="active">All (BI + Tables)</button>
+                <button type="button" data-bi-view="tables">Table Manager</button>
+                <button type="button" data-bi-view="charts">Executive Charts</button>
+              </div>
+            </div>
+
+            <section id="bi-charts-section" class="panel hero-panel">
+              <div class="panel-heading">
+                <div><p class="module-kicker">EXECUTIVE BI SUMMARY</p><h2>Business health &amp; cross-module signals</h2></div>
+                <span class="badge">Actual Snapshot</span>
+              </div>
+              <p class="section-lead">Live read-only aggregations computed deterministically from your current DataSnapshot.</p>
               <div id="overview-kpis" class="module-stats loading-block">Loading module signals…</div>
               <div class="overview-visual-grid" aria-label="Business performance charts">
                 <section class="overview-chart-card">
@@ -79,87 +98,110 @@
                   <div class="chart-heading"><h3>Financial position</h3><span>SGD</span></div>
                   <div id="overview-financial-position" class="overview-chart"></div>
                 </section>
-                <section class="overview-chart-card">
+                <div class="overview-chart-card">
                   <div class="chart-heading"><h3>Process workload</h3><span>Active objects</span></div>
                   <div id="overview-process-workload" class="overview-chart"></div>
+                </div>
+              </div>
+            </section>
+
+            <section id="data-explorer-panel" class="panel data-explorer-panel" aria-labelledby="data-explorer-heading">
+              <div class="panel-heading">
+                <div>
+                  <p class="module-kicker">POWER BI DATA MODEL &amp; TABLE MANAGER</p>
+                  <h2 id="data-explorer-heading">Uploaded Tables, Schemas &amp; Row Editor</h2>
+                </div>
+                <div class="explorer-head-actions">
+                  <button id="toggle-upload-guide" class="secondary-button-dark" type="button">Upload Guide (8 Schemas)</button>
+                  <button id="open-custom-table-btn" class="secondary-button-dark" type="button">+ New Custom Table</button>
+                  <button id="export-table-csv" class="secondary-button-dark" type="button">Export CSV</button>
+                </div>
+              </div>
+              <p class="section-lead">Manage all 8 Operation-Model tables or upload custom CSV tables. Edit/delete rows, replace a whole table, or download CSV templates.</p>
+
+              <section id="upload-guide-panel" class="upload-guide-panel" hidden></section>
+
+              <div id="data-table-cards" class="data-table-cards" role="tablist" aria-label="Business data tables"></div>
+
+              <div class="explorer-active-header">
+                <div>
+                  <h3 id="data-table-title">Select a table</h3>
+                  <p id="data-table-subtitle" class="muted">Loading table metadata…</p>
+                </div>
+                <div class="explorer-table-controls">
+                  <div id="data-table-origins" class="origin-pills"></div>
+                  <div class="table-crud-actions">
+                    <button id="add-table-row-btn" class="primary-chip-btn" type="button">+ Add Row</button>
+                    <button id="replace-table-csv-btn" class="secondary-button-dark" type="button">Replace CSV</button>
+                    <button id="download-table-template-btn" class="secondary-button-dark" type="button">Template</button>
+                    <button id="delete-table-btn" class="danger-chip-btn" type="button">Clear Table</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="explorer-visual-strip">
+                <div id="data-table-kpis" class="explorer-kpis"></div>
+                <section class="overview-chart-card explorer-chart-card">
+                  <div class="chart-heading">
+                    <h3 id="data-table-chart-title">Distribution</h3>
+                    <span class="badge">Exact slice</span>
+                  </div>
+                  <div id="data-table-chart" class="overview-chart"></div>
                 </section>
               </div>
-              <h3>Business areas</h3>
-              <div id="overview-modules" class="module-launch-grid"></div>
-              <div class="module-note">Simulations stay separate until human review.</div>
-            </section>
-          </section>
 
-          <section class="page-view" data-page="sales" hidden>
-            <section class="panel">
-              <div class="panel-heading"><div><p class="module-kicker">ORDER TO CASH</p><h2>Sales</h2></div><span class="badge">Actual</span></div>
-              <p class="section-lead">Track orders, fulfilment and backlog.</p>
-              <div id="sales-kpis" class="module-stats loading-block">Loading sales data…</div>
-              <div class="module-grid two-column">
-                <div class="module-section"><h3>Order status</h3><div id="sales-status"></div></div>
-                <div class="module-section"><h3>Top SKUs by order value</h3><div id="sales-skus" class="scroll-table"></div></div>
-              </div>
-              <div class="module-section"><h3>Backlog</h3><div id="sales-backlog" class="scroll-table"></div></div>
-              <details class="module-note-details"><summary>Data notes</summary><div id="sales-note" class="module-note"></div></details>
-            </section>
-          </section>
-
-          <section class="page-view" data-page="inventory" hidden>
-            <section class="panel">
-              <div class="panel-heading"><div><p class="module-kicker">STOCK CONTROL</p><h2>Inventory</h2></div><span class="badge">Rules</span></div>
-              <p class="section-lead">Review stock risk and replenishment needs.</p>
-              <div id="inventory-kpis" class="module-stats loading-block">Loading inventory data…</div>
-              <div class="module-grid two-column inventory-layout">
-                <div class="module-section"><h3>Risk distribution</h3><div id="inventory-risks"></div></div>
-                <div class="module-section">
-                  <div class="inventory-section-heading"><div><p class="module-kicker">ACTUAL SNAPSHOT</p><h3>Reorder candidates</h3></div><span id="inventory-candidate-source" class="badge">Actual State</span></div>
-                  <form id="inventory-candidate-form" class="inventory-controls" aria-describedby="inventory-candidate-status">
-                    <label>Risk level<select id="inventory-risk-level"><option value="all">All</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select></label>
-                    <label>Result limit<input id="inventory-top-n" type="number" min="1" max="100" value="10" required></label>
-                    <button id="inventory-refresh-candidates" type="submit">Refresh candidates</button>
-                  </form>
-                  <p id="inventory-candidate-status" class="inventory-inline-status" role="status" aria-live="polite">Loading current candidates…</p>
-                  <div id="inventory-candidates" class="scroll-table"></div>
+              <div class="explorer-grid-toolbar">
+                <div class="explorer-filters">
+                  <label class="explorer-search-label">
+                    <span>Search</span>
+                    <input id="data-table-search" type="search" placeholder="Filter by ID, SKU, name, status…" />
+                  </label>
+                  <label>
+                    <span>Filter</span>
+                    <select id="data-table-filter">
+                      <option value="">All values</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>Rows</span>
+                    <select id="data-table-page-size">
+                      <option value="15" selected>15</option>
+                      <option value="50">50</option>
+                      <option value="200">200</option>
+                      <option value="all">All</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="explorer-pagination">
+                  <span id="data-table-meta" class="mono muted">0 rows</span>
+                  <button id="data-table-prev" type="button" disabled>Prev</button>
+                  <button id="data-table-next" type="button" disabled>Next</button>
                 </div>
               </div>
-              <details class="module-note-details"><summary>Data notes</summary><div id="inventory-note" class="module-note"></div></details>
-              <section class="inventory-strategy-section" aria-labelledby="inventory-strategy-title">
-                <div class="inventory-section-heading"><div><p class="module-kicker">WHAT-IF SIMULATION</p><h3 id="inventory-strategy-title">Strategy comparison</h3></div><span class="badge">Simulation</span></div>
-                <p class="section-lead">Compare four strategies. No purchase order is created.</p>
-                <form id="inventory-strategy-form" class="inventory-strategy-controls" aria-describedby="inventory-strategy-status">
-                  <label>Horizon days<input id="inventory-horizon-days" type="number" min="1" max="365" value="30" required></label>
-                  <label>Effective replenishment day<input id="inventory-effective-day" type="number" min="0" step="0.1" value="3" required></label>
-                  <label>Random seed<input id="inventory-random-seed" type="number" step="1" value="42" required></label>
-                  <button id="inventory-compare-strategies" type="submit">Compare strategies</button>
-                </form>
-                <p id="inventory-strategy-status" class="inventory-inline-status" role="status" aria-live="polite">Choose parameters, then compare strategies.</p>
-                <div id="inventory-strategy-results" hidden>
-                  <div id="inventory-recommendation"></div>
-                  <div class="module-section inventory-comparison-block"><h3>Four-strategy comparison</h3><div id="inventory-strategy-table" class="scroll-table"></div></div>
-                  <div class="module-grid two-column">
-                    <div class="module-section"><h3>Demand shortages</h3><div id="inventory-shortages"></div></div>
-                    <div class="module-section"><h3>Decision boundary</h3><p id="inventory-decision-boundary" class="inventory-boundary"></p></div>
-                  </div>
-                  <details class="inventory-evidence"><summary>Assumptions, limitations and simulation evidence</summary><div id="inventory-evidence-content"></div></details>
-                </div>
-              </section>
-            </section>
-          </section>
 
-          <section class="page-view" data-page="accounting" hidden>
-            <section class="panel">
-              <div class="panel-heading"><div><p class="module-kicker">FINANCIAL ANCHOR</p><h2>Accounting</h2></div><span class="badge warning-badge">Demo balances</span></div>
-              <p class="section-lead">Review balances, margin and working capital.</p>
-              <div id="accounting-kpis" class="module-stats loading-block">Loading accounting data…</div>
-              <div class="module-section"><h3>Balances</h3><div id="accounting-balances" class="scroll-table"></div></div>
-              <details class="module-note-details warning-details"><summary>Data notes</summary><div id="accounting-note" class="module-note warning-note"></div></details>
+              <div id="data-table-grid" class="explorer-grid-wrap"></div>
             </section>
           </section>
 
           <section class="page-view" data-page="operations" hidden>
+            <section class="panel process-model-hero" id="processes-panel">
+              <div class="panel-heading">
+                <div>
+                  <p class="module-kicker">OOP PROCESS OPERATION MODEL</p>
+                  <h2>Object Queues, Shared Pools &amp; YAML Flow</h2>
+                </div>
+                <span class="badge">Live OOP Model</span>
+              </div>
+              <p class="section-lead">Every uploaded Sales Order &amp; Purchase Order is hydrated into a linked OOP object flowing through the YAML process nodes—exposing per-node queue depth, passed throughput, work/drain hours, and stock-gate blockages.</p>
+              <div id="operation-model-summary" class="operation-model-summary"></div>
+              <div id="oop-object-tracer" class="oop-object-tracer"></div>
+              <div id="process-flows" class="process-flows"></div>
+              <div id="node-detail" class="node-detail">Select any activity node above to inspect its live object queue, work/drain math, YAML operations, and Dr/Cr postings.</div>
+            </section>
+
             <section class="panel operations-summary">
-              <div class="panel-heading"><div><p class="module-kicker">PROCESS STATE</p><h2>Operations</h2></div><span class="badge">Actual + simulation</span></div>
-              <p class="section-lead">Inspect workload and test isolated scenarios.</p>
+              <div class="panel-heading"><div><p class="module-kicker">PROCESS WORKLOAD &amp; CAPACITY</p><h2>Current Snapshot State</h2></div><span class="badge">Actual</span></div>
+              <p class="section-lead">Live bottleneck counts and resource capacities mapped onto the process model above.</p>
               <div id="operations-kpis" class="module-stats loading-block">Loading operations data…</div>
               <div class="module-grid two-column">
                 <div class="module-section"><h3>Objects by current step</h3><div id="operations-nodes" class="scroll-table"></div></div>
@@ -168,16 +210,9 @@
               <details class="module-note-details"><summary>Data notes</summary><div id="operations-note" class="module-note"></div></details>
             </section>
 
-            <section class="panel" id="processes-panel">
-              <h2>1. Process Flows</h2>
-              <p class="section-lead">View the process rules used by the simulator.</p>
-              <div id="process-flows" class="process-flows"></div>
-              <div id="node-detail" class="node-detail muted">Select a node to inspect its YAML-defined details.</div>
-            </section>
-
             <section class="panel focused-panel" id="scenario-panel">
-              <h2>2. Scenario Builder</h2>
-              <p class="section-lead">Add events and run an isolated scenario.</p>
+              <div class="panel-heading"><div><p class="module-kicker">ISOLATED SIMULATION</p><h2>Scenario Builder</h2></div><span class="badge">What-if</span></div>
+              <p class="section-lead">Add events and run an isolated scenario without mutating Actual State.</p>
               <form id="session-form" class="stacked compact-form">
                 <label>Session name <input id="session-name" value="Baseline" required /></label>
                 <button type="submit">Create session</button>
@@ -199,58 +234,19 @@
             </section>
 
             <section class="panel focused-panel" id="comparison-panel">
-              <h2>3. Scenario Comparison</h2>
+              <div class="panel-heading"><div><p class="module-kicker">COUNTERFACTUAL DIFF</p><h2>Scenario Comparison</h2></div><span class="badge">Baseline vs Alt</span></div>
               <p class="section-lead">Compare an alternative with a pinned baseline.</p>
               <div class="row action-row"><button id="set-baseline" type="button" disabled>Pin current run as baseline</button><button id="run-compare" type="button" disabled>Compare with baseline</button></div>
               <div id="comparison-table" class="comparison"></div>
             </section>
 
             <section class="panel focused-panel" id="playback-panel">
-              <h2>4. Process Trace Playback</h2>
-              <p class="section-lead">Replay events and inspect the audit trail.</p>
+              <div class="panel-heading"><div><p class="module-kicker">EXECUTION TRACE</p><h2>Process Trace Playback</h2></div><span class="badge">Step replay</span></div>
+              <p class="section-lead">Replay simulated events across the process swimlanes above and inspect accounting postings.</p>
               <div class="row playback-controls"><button id="play" type="button" disabled>Play</button><button id="pause" type="button" disabled>Pause</button><button id="step" type="button" disabled>Step</button><input id="scrub" type="range" min="0" max="0" value="0" disabled /><span id="clock" class="mono">hour 0</span></div>
               <div id="utilization" class="utilization"></div>
               <details><summary>Trace and audit evidence</summary><div id="audit-evidence"></div><h3>Ordered process events (first 100)</h3><div id="trace-table" class="scroll-table"></div><h3>Balanced accounting impacts (first 100)</h3><div id="accounting-table" class="scroll-table"></div></details>
             </section>
-          </section>
-
-          <section class="page-view" data-page="crm" hidden>
-      <section class="panel" id="crm-panel">
-        <h2>Customer Relationships <span class="badge crm-badge">Shared snapshot</span></h2>
-        <p class="muted">RFM reflects ordered value; risk reflects pending-order exceptions. Simulations test options, not causes.</p>
-        <div id="crm-summary" class="crm-summary"></div>
-        <div class="crm-grid">
-          <div>
-            <h3>Service cases</h3>
-            <div id="crm-complaints" class="scroll-table"></div>
-          </div>
-          <div>
-            <h3>Case review</h3>
-            <div id="crm-detail" class="crm-detail muted">Select an order-service case to investigate.</div>
-            <form id="crm-proposal-form" class="stacked" hidden>
-              <label>
-                Resolution option
-                <select id="crm-resolution"></select>
-              </label>
-              <label>Unsent customer reply <textarea id="crm-reply" rows="4"></textarea></label>
-              <label>Internal note <textarea id="crm-internal" rows="3"></textarea></label>
-              <button type="submit">Submit for human review</button>
-            </form>
-          </div>
-        </div>
-        <div class="crm-review">
-          <h3>Approvals</h3>
-          <div class="row">
-            <label>Reviewer <input id="crm-reviewer" value="Demo Reviewer" /></label>
-            <label>Review note <input id="crm-review-note" placeholder="Optional decision note" /></label>
-          </div>
-          <div id="crm-proposals" class="scroll-table"></div>
-        </div>
-        <details>
-          <summary>Data provenance</summary>
-          <pre id="crm-provenance" class="mono"></pre>
-        </details>
-      </section>
           </section>
 
           <section class="page-view" data-page="assistant" hidden>
@@ -263,13 +259,14 @@
                 <div class="assistant-toolbar-actions">
                   <details class="assistant-about">
                     <summary>About</summary>
-                  <div class="assistant-boundary-copy">
+                    <div class="assistant-boundary-copy">
                       <b>Evidence first</b>
                       <p>Numbers come from business tools. Simulations stay separate from Actual State.</p>
                       <p>Recommendations require human review. External search is optional.</p>
-                  </div>
-                </details>
+                    </div>
+                  </details>
                   <span class="assistant-status"><i aria-hidden="true"></i><span id="assistant-badge">Checking…</span></span>
+                  <button id="assistant-verify-btn" type="button" class="secondary-button-dark">Test connection</button>
                 </div>
               </header>
 
@@ -297,40 +294,59 @@
         </main>
       </div>
     </div>
-    <dialog id="data-upload-dialog" class="data-upload-dialog" aria-labelledby="data-upload-title">
+
+    <dialog id="custom-table-dialog" class="data-upload-dialog" aria-labelledby="custom-table-title">
       <div class="dialog-heading">
-        <div><p class="module-kicker">ACTUAL STATE INTAKE</p><h2 id="data-upload-title">Upload CSV data</h2></div>
-        <button id="close-data-upload" class="icon-button" type="button" aria-label="Close upload dialog">×</button>
+        <div><p class="module-kicker">NEW CUSTOM TABLE</p><h2 id="custom-table-title">Upload Custom CSV Table</h2></div>
+        <button id="close-custom-table" class="icon-button" type="button" aria-label="Close custom table dialog">×</button>
       </div>
-      <p class="section-lead">Inspect the file first. Import creates a new immutable snapshot and refreshes the dashboards.</p>
-      <form id="data-upload-form" class="data-upload-form">
-        <label>Data type
-          <select id="data-upload-type">
-            <option value="">Auto-detect</option>
-            <option value="customers">Customers</option>
-            <option value="suppliers">Suppliers</option>
-            <option value="items">Items</option>
-            <option value="inventory">Inventory</option>
-            <option value="sales_orders">Sales orders</option>
-            <option value="purchase_orders">Purchase orders</option>
-            <option value="resources">Resources</option>
-            <option value="opening_balances">Opening balances</option>
-          </select>
-        </label>
-        <label>CSV file<input id="data-upload-file" type="file" accept=".csv,text/csv" required></label>
-        <label>Data origin
-          <select id="data-upload-origin"><option value="source">Source</option><option value="synthetic">Synthetic</option></select>
-        </label>
-        <label>Upload authorization<input id="data-upload-token" type="password" autocomplete="off" placeholder="Required for import"></label>
+      <p class="section-lead">Upload any CSV file as a new BI table (stored in SQLite for Power BI exploration).</p>
+      <form id="custom-table-form" class="data-upload-form">
+        <label>Table ID (lowercase slug)<input id="custom-table-id" placeholder="e.g. marketing_spend" pattern="[a-z][a-z0-9_-]{1,60}" required /></label>
+        <label>Display Name<input id="custom-table-label" placeholder="e.g. Marketing Spend" required /></label>
+        <label class="full-span">Description<input id="custom-table-desc" placeholder="Optional notes about this table" /></label>
+        <label class="full-span">CSV file<input id="custom-table-file" type="file" accept=".csv,text/csv" required /></label>
         <div class="dialog-actions">
-          <button id="inspect-data-upload" type="submit">Inspect file</button>
-          <button id="commit-data-upload" type="button" disabled>Import to Actual State</button>
+          <button type="submit">Create / Update Custom Table</button>
         </div>
       </form>
-      <div id="data-upload-status" class="upload-status" role="status" aria-live="polite">Choose a canonical CSV file to begin.</div>
-      <div id="data-upload-preview" class="upload-preview" hidden></div>
-      <p class="upload-boundary">Imports are actual data changes. Simulations remain separate and no external business action is triggered.</p>
+      <div id="custom-table-status" class="upload-status" role="status" aria-live="polite">Choose any CSV with a header row.</div>
     </dialog>
-    <script src="/app.js?v=workspace-20260926"></script>
+
+    <dialog id="replace-table-dialog" class="data-upload-dialog" aria-labelledby="replace-table-title">
+      <div class="dialog-heading">
+        <div><p class="module-kicker">REPLACE CANONICAL TABLE</p><h2 id="replace-table-title">Re-upload Table CSV</h2></div>
+        <button id="close-replace-table" class="icon-button" type="button" aria-label="Close replace table dialog">×</button>
+      </div>
+      <p class="section-lead">Validates the whole CSV before replacing all rows of <strong id="replace-table-target"></strong>.</p>
+      <form id="replace-table-form" class="data-upload-form">
+        <label>CSV file<input id="replace-table-file" type="file" accept=".csv,text/csv" required /></label>
+        <label>Data origin
+          <select id="replace-table-origin"><option value="source">Source</option><option value="synthetic">Synthetic</option></select>
+        </label>
+        <label class="full-span checkbox-row"><input id="replace-table-cascade" type="checkbox" /> <span>Cascade clear dependent tables if foreign keys exist (e.g. inventory/orders when replacing items)</span></label>
+        <div class="dialog-actions">
+          <button type="submit">Validate &amp; Replace Table</button>
+        </div>
+      </form>
+      <div id="replace-table-status" class="upload-status" role="status" aria-live="polite">Select a valid CSV file matching this table's schema.</div>
+    </dialog>
+
+    <dialog id="row-editor-dialog" class="data-upload-dialog" aria-labelledby="row-editor-title">
+      <div class="dialog-heading">
+        <div><p class="module-kicker">ROW EDITOR</p><h2 id="row-editor-title">Add / Edit Row</h2></div>
+        <button id="close-row-editor" class="icon-button" type="button" aria-label="Close row editor">×</button>
+      </div>
+      <p id="row-editor-subtitle" class="section-lead">Changes are saved immediately to SQLite and republish the DataSnapshot &amp; OOP Operation Model.</p>
+      <form id="row-editor-form" class="data-upload-form">
+        <div id="row-editor-fields" class="row-editor-fields full-span"></div>
+        <div class="dialog-actions">
+          <button type="submit">Save Row</button>
+        </div>
+      </form>
+      <div id="row-editor-status" class="upload-status" role="status" aria-live="polite"></div>
+    </dialog>
+
+    <script src="/app.js?v=ux-llm-20261204"></script>
   </body>
 </html>

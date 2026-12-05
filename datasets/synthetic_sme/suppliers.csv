@@ -1,0 +1,4 @@
+supplier_number,name,active,business_timestamp,data_origin,source_record_id
+SUPP-KEY01,KeyCraft Peripherals Asia,true,2026-09-12T23:59:00+08:00,synthetic,supp:001
+SUPP-ERGO02,ErgoMotion Singapore,true,2026-09-12T23:59:00+08:00,synthetic,supp:002
+SUPP-DISP03,VisionDisplays Regional,true,2026-09-12T23:59:00+08:00,synthetic,supp:003

@@ -1,0 +1,6 @@
+customer_number,name,active,business_timestamp,data_origin,source_record_id
+NW-ALFKI,Alfreds Futterkiste,true,2026-09-12T23:59:00+08:00,derived,ALFKI
+NW-BONAP,Bon app',true,2026-09-12T23:59:00+08:00,derived,BONAP
+NW-QUICK,QUICK-Stop,true,2026-09-12T23:59:00+08:00,derived,QUICK
+NW-FRANK,Frankenversand,true,2026-09-12T23:59:00+08:00,derived,FRANK
+NW-RATTC,Rattlesnake Canyon Grocery,true,2026-09-12T23:59:00+08:00,derived,RATTC

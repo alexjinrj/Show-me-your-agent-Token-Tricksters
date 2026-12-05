@@ -1,0 +1,6 @@
+sku,name,standard_cost,list_price,reorder_point,active,business_timestamp,data_origin,source_record_id
+NW-CHAI,Dharamsala Chai Tea (Box of 10),9.5000,18.0000,10,true,2026-09-12T23:59:00+08:00,derived,1
+NW-CHANG,Tibetan Chang Barley Beer,11.2000,19.0000,15,true,2026-09-12T23:59:00+08:00,derived,2
+NW-ANISEED,Aniseed Syrup (500 ml),6.0000,10.0000,5,true,2026-09-12T23:59:00+08:00,derived,3
+NW-GUMBO,Chef Anton's Gumbo Mix,12.5000,21.3500,8,true,2026-09-12T23:59:00+08:00,derived,5
+NW-IKURA,Tokyo Ikura Salmon Caviar,21.0000,31.0000,5,true,2026-09-12T23:59:00+08:00,derived,10

@@ -1,0 +1,7 @@
+sku,warehouse,quantity,business_timestamp,data_origin,source_record_id
+KB-M87,SG-WH-01,40,2026-09-12T23:59:00+08:00,synthetic,inv:001
+MO-W10,SG-WH-01,65,2026-09-12T23:59:00+08:00,synthetic,inv:002
+HP-ANC,SG-WH-01,2,2026-09-12T23:59:00+08:00,synthetic,inv:003
+CH-E01,SG-WH-01,1,2026-09-12T23:59:00+08:00,synthetic,inv:004
+MN-4K27,SG-WH-01,18,2026-09-12T23:59:00+08:00,synthetic,inv:005
+USBC-HUB,SG-WH-01,90,2026-09-12T23:59:00+08:00,synthetic,inv:006

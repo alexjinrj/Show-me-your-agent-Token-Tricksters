@@ -61,29 +61,46 @@ def test_snapshot_manifest_and_openings(client: TestClient) -> None:
     assert body["source_manifest"]["embedded_exception"]["backlog_orders"] == 100
 
 
-def test_enterprise_state_api_exposes_one_canonical_record_shape(client: TestClient) -> None:
-    response = client.get(
-        "/api/enterprise-state",
-        params={"record_kind": "object", "record_type": "inventory_position"},
-    )
+def test_overview_endpoint_returns_bi_charts_and_operations_summary(client: TestClient) -> None:
+    response = client.get("/api/overview")
     assert response.status_code == 200
     body = response.json()
-    assert body["state_type"] == "actual"
-    assert body["as_of_time"] == "2026-09-12T15:59:00Z"
-    assert len(body["records"]) == 40
-    record_id, record = next(iter(body["records"].items()))
-    assert record_id.startswith("inventory_position:")
-    assert record["record_kind"] == "object"
-    assert record["record_type"] == "inventory_position"
-    assert "quantity_on_hand" in record["data"]
+    assert body["schema_version"] == "overview-summary-v1"
+    assert body["headline"]["backlog_count"] == 100
+    assert body["headline"]["service_case_count"] == 100
+    assert body["charts"]["order_status"]["total"] == 500
+    assert body["charts"]["inventory_risk"]["total"] == 40
+    assert body["charts"]["process_workload"]["order_to_cash"] == 500
+    assert body["operations"]["summary"]["business_object_count"] == 550
 
-    detail = client.get(f"/api/enterprise-state/records/{record_id}")
-    assert detail.status_code == 200
-    assert detail.json()["record_id"] == record_id
 
-    history = client.get(
-        "/api/enterprise-state",
-        params={"record_kind": "event"},
-    )
-    assert history.status_code == 200
-    assert len(history.json()["records"]) == 596
+def test_data_tables_endpoint_returns_all_eight_tables_and_process_overlays(
+    client: TestClient,
+) -> None:
+    response = client.get("/api/v1/data/tables")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["schema_version"] == "data-tables-v1"
+    table_ids = [item["id"] for item in body["tables"]]
+    assert table_ids == [
+        "sales_orders",
+        "purchase_orders",
+        "inventory",
+        "items",
+        "customers",
+        "suppliers",
+        "resources",
+        "opening_balances",
+    ]
+    tables = {item["id"]: item for item in body["tables"]}
+    assert tables["sales_orders"]["row_count"] == 500
+    assert tables["purchase_orders"]["row_count"] == 50
+    assert tables["inventory"]["row_count"] == 40
+    assert tables["items"]["row_count"] == 40
+    assert tables["customers"]["row_count"] == 486
+    assert tables["suppliers"]["row_count"] == 8
+    assert len(tables["sales_orders"]["kpis"]) == 4
+    assert len(tables["sales_orders"]["rows"]) == 500
+    assert isinstance(tables["sales_orders"]["rows"][0]["amount"], str)
+    assert body["node_objects"]
+    assert body["resource_capacities"]["warehouse_staff"] == "2.0000"

@@ -2,7 +2,7 @@ import csv
 from decimal import Decimal
 from pathlib import Path
 
-from tools.inventory.demand import (
+from agent.tools.inventory.demand import (
     calculate_demand_shortages,
     create_demand_aligned_events,
 )
@@ -117,7 +117,7 @@ def test_shortages_create_simulated_events() -> None:
 
 def test_demo_data_demand_shortages() -> None:
     project_root = Path(__file__).resolve().parents[2]
-    data_dir = project_root / "data/load_data/adventureworks_demo"
+    data_dir = project_root / "datasets/adventureworks_demo"
 
     inventory = read_csv(data_dir / "inventory.csv")
     sales = read_csv(data_dir / "sales_orders.csv")

@@ -63,7 +63,7 @@ class RetrievalGateway:
 def test_assistant_discovers_filters_compares_and_persists(client: TestClient) -> None:
     context = client.app.state.context
     before = context.base_manifest().content_hash
-    client.app.state.runtime.gateway = RetrievalGateway()
+    client.app.state.runtime.llm_client = RetrievalGateway()
     response = client.post("/api/assistant", json={"message": "Compare monthly order amounts"})
     assert response.status_code == 200
     run = response.json()

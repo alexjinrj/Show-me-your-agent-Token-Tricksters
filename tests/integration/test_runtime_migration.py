@@ -6,14 +6,14 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect
 
-from enterprise_state.database import make_engine, sqlite_url
-from enterprise_state.models import AgentRunRow
+from db.database import make_engine, sqlite_url
+from db.models import AgentRunRow
 
 
 def test_agent_runs_migration_on_pre_runtime_database(tmp_path: Path) -> None:
     root = Path(__file__).parents[2]
-    config = Config(str(root / "alembic.ini"))
-    config.set_main_option("script_location", str(root / "migrations"))
+    config = Config(str(root / "src/db/alembic.ini"))
+    config.set_main_option("script_location", str(root / "src/db/migrations"))
     url = sqlite_url(tmp_path / "migration.db")
     config.set_main_option("sqlalchemy.url", url)
     command.upgrade(config, "0003_sales_tool_audit")

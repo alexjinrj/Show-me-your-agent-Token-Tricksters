@@ -2,13 +2,13 @@ from datetime import UTC, datetime
 
 import pytest
 
-from core.models import (
-    SnapshotBundle,
-    SnapshotManifest,
-    SnapshotRecord,
-)
-from tools.inventory.snapshot_adapter import (
+from agent.tools.inventory.snapshot_adapter import (
     extract_inventory_strategy_rows,
+)
+from domain.models import (
+    DataSnapshot,
+    SnapshotMeta,
+    SnapshotRecord,
 )
 
 SNAPSHOT_ID = "00000000-0000-0000-0000-000000000001"
@@ -17,9 +17,9 @@ NOW = datetime(2026, 9, 12, tzinfo=UTC)
 
 def build_snapshot(
     *records: SnapshotRecord,
-) -> SnapshotBundle:
-    return SnapshotBundle(
-        manifest=SnapshotManifest(
+) -> DataSnapshot:
+    return DataSnapshot(
+        manifest=SnapshotMeta(
             snapshot_id=SNAPSHOT_ID,
             company_id="SG-SME-001",
             as_of_time=NOW,

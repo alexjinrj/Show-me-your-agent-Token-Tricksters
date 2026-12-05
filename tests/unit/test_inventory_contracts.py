@@ -3,7 +3,7 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from tools.inventory.contracts import (
+from agent.tools.inventory.contracts import (
     INVENTORY_TOOL_INPUTS,
     ReorderCandidatesInput,
     StrategyAnalysisInput,

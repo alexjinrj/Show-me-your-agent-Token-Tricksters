@@ -1,0 +1,7 @@
+customer_number,name,active,business_timestamp,data_origin,source_record_id
+CUST-001,TechNova Solutions Pte Ltd,true,2026-09-12T23:59:00+08:00,synthetic,cust:001
+CUST-002,Apex Creative Media,true,2026-09-12T23:59:00+08:00,synthetic,cust:002
+CUST-003,Urban Coworking Hub,true,2026-09-12T23:59:00+08:00,synthetic,cust:003
+CUST-004,Beacon FinTech Labs,true,2026-09-12T23:59:00+08:00,synthetic,cust:004
+CUST-005,Horizon Digital Agency,true,2026-09-12T23:59:00+08:00,synthetic,cust:005
+CUST-006,Starlight Consulting SG,true,2026-09-12T23:59:00+08:00,synthetic,cust:006

@@ -9,9 +9,9 @@ from urllib.error import HTTPError
 import pytest
 from pydantic import ValidationError
 
-from tools.research.web import PublicEventTools, SearchUnavailable, TavilySearch
-from tools.retrieval.contracts import SpikeAnalysis
-from tools.retrieval.spikes import analyze_days
+from agent.tools.external.web import PublicEventTools, SearchUnavailable, TavilySearch
+from agent.tools.retrieval.contracts import SpikeAnalysis
+from agent.tools.retrieval.spikes import analyze_days
 
 
 def june_rows() -> tuple[list[dict[str, str]], dict[str, Any]]:
@@ -150,7 +150,7 @@ def test_transport_is_bounded_and_never_echoes_provider_secret(
             assert timeout == 15
             return Response()
 
-    monkeypatch.setattr("tools.research.web.build_opener", lambda *args: Opener())
+    monkeypatch.setattr("agent.tools.external.web.build_opener", lambda *args: Opener())
     assert TavilySearch("test-not-real").search("public topic") == {"results": []}
     assert captured["payload"]["auto_parameters"] is False
     assert captured["payload"]["include_answer"] is False
@@ -160,7 +160,7 @@ def test_transport_is_bounded_and_never_echoes_provider_secret(
         def open(self, *args, **kwargs):
             raise HTTPError("https://api.tavily.com/search", 429, "provider-secret", {}, None)
 
-    monkeypatch.setattr("tools.research.web.build_opener", lambda *args: FailedOpener())
+    monkeypatch.setattr("agent.tools.external.web.build_opener", lambda *args: FailedOpener())
     with pytest.raises(SearchUnavailable, match="HTTP 429") as error:
         TavilySearch("test-not-real").search("public topic")
     assert "provider-secret" not in str(error.value)

@@ -1,0 +1,31 @@
+{
+  "dataset": "Microsoft Northwind Traders (Mini Extract)",
+  "description": "A classic compact trading company extract with Chai, Chang, and Gumbo items.",
+  "license": "MIT",
+  "row_counts": {
+    "customers": 5,
+    "suppliers": 3,
+    "items": 5,
+    "inventory": 5,
+    "sales_orders": 9,
+    "purchase_orders": 5,
+    "resources": 6,
+    "opening_balances": 6
+  },
+  "source_file_sha256": {
+    "customers": "69f1222d6b9b86216b815628236374f098669f84836b9cbb64f2a037d394c778",
+    "suppliers": "37c4072ffd88d54b36bb79a108c963583ea6279203adaef7472da011f490a61a",
+    "items": "bf9b281e47c3389e3d88d7366daba52282bb543ed2c1580b9ae7c5facf1da808",
+    "inventory": "de03afd0d5295ccee00699f184d8e8bcfd82c154258206d76a4274e226ad7fcc",
+    "sales_orders": "5825f40edfffea2cdd978c1c870ddd30e89f6a4cd0e8ac847a3c73ef2db6747e",
+    "purchase_orders": "e7b36141948ff381534f5798afeea01c0fbb2db5339c9dc30c955857adf5e78e",
+    "resources": "1ad4630d9eb51627d3c7604153ab54c1da7af812e3cddd91e931e3b33a91b361",
+    "opening_balances": "55b56cd30e07745f92986ecb7a5a3f65eaf0966039fa30a842720b767a765103"
+  },
+  "transform": {
+    "target_as_of": "2026-09-12T23:59:00+08:00",
+    "target_company": "NW-TRADERS-001",
+    "target_currency": "SGD",
+    "target_timezone": "Asia/Singapore (+08:00)"
+  }
+}

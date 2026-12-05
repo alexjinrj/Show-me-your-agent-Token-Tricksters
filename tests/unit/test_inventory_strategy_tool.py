@@ -5,18 +5,18 @@ from typing import cast
 
 import pytest
 
-import tools.inventory.strategy as tool
-from core.models import (
+import agent.tools.inventory.strategy as tool
+from agent.tools.inventory.reorder import (
+    ReorderCandidate,
+)
+from agent.tools.inventory.snapshot_adapter import (
+    InventoryStrategyRows,
+)
+from domain.models import (
+    DataSnapshot,
     ScenarioEvent,
     SimulationMetrics,
     SimulationRunResult,
-    SnapshotBundle,
-)
-from tools.inventory.reorder import (
-    ReorderCandidate,
-)
-from tools.inventory.snapshot_adapter import (
-    InventoryStrategyRows,
 )
 
 
@@ -193,7 +193,7 @@ def test_tool_runs_and_selects_best_strategy(
     observed_quantities: list[Decimal] = []
 
     def fake_run_simulation(
-        _snapshot: SnapshotBundle,
+        _snapshot: DataSnapshot,
         events: list[ScenarioEvent],
         _horizon_days: int,
         _random_seed: int,
@@ -208,7 +208,7 @@ def test_tool_runs_and_selects_best_strategy(
     )
 
     result = tool.run_inventory_strategy_analysis(
-        cast(SnapshotBundle, object()),
+        cast(DataSnapshot, object()),
     )
 
     assert observed_quantities == [

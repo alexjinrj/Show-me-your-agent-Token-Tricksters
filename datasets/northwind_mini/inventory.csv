@@ -1,0 +1,6 @@
+sku,warehouse,quantity,business_timestamp,data_origin,source_record_id
+NW-CHAI,SG-WH-01,39,2026-09-12T23:59:00+08:00,derived,inv:nw:1
+NW-CHANG,SG-WH-01,17,2026-09-12T23:59:00+08:00,derived,inv:nw:2
+NW-ANISEED,SG-WH-01,13,2026-09-12T23:59:00+08:00,derived,inv:nw:3
+NW-GUMBO,SG-WH-01,1,2026-09-12T23:59:00+08:00,derived,inv:nw:5
+NW-IKURA,SG-WH-01,31,2026-09-12T23:59:00+08:00,derived,inv:nw:10

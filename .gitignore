@@ -4,12 +4,10 @@
 .ruff_cache/
 .venv/
 .deps/
-.conda-sales/
+.local/
 .env
 .env.*
 !.env.example
 *.db
-demo-output/
-sales_report/
-runtime_data/
 __pycache__/
+.DS_Store

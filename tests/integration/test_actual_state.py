@@ -8,8 +8,8 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from enterprise_state.models import BusinessEventRow, CustomerRow
-from enterprise_state.service import ActualStateService, commit_demo_files
+from db.models import BusinessEventRow, CustomerRow
+from db.store import StateStore, commit_demo_files
 
 ORDER = (
     "customers",
@@ -23,11 +23,11 @@ ORDER = (
 )
 
 
-def seed(service: ActualStateService, demo_path: Path) -> None:
+def seed(service: StateStore, demo_path: Path) -> None:
     commit_demo_files(service, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
 
 
-def test_rejected_ingestion_creates_no_events(service: ActualStateService, tmp_path: Path) -> None:
+def test_rejected_ingestion_creates_no_events(service: StateStore, tmp_path: Path) -> None:
     source = tmp_path / "bad.csv"
     source.write_text(
         "customer_number,name,active,business_timestamp,data_origin,source_record_id\n"
@@ -44,7 +44,7 @@ def test_rejected_ingestion_creates_no_events(service: ActualStateService, tmp_p
 
 
 def test_import_csv_maps_upload_and_generates_master_lineage(
-    service: ActualStateService, tmp_path: Path
+    service: StateStore, tmp_path: Path
 ) -> None:
     source = tmp_path / "customer-upload.csv"
     source.write_text(
@@ -94,7 +94,7 @@ def test_import_csv_maps_upload_and_generates_master_lineage(
 
 
 def test_demo_ingestion_is_lineage_complete_and_idempotent(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     seed(service, demo_path)
     counts = service.counts()
@@ -122,7 +122,7 @@ def test_demo_ingestion_is_lineage_complete_and_idempotent(
         )
 
 
-def test_snapshot_is_canonical_and_detached(service: ActualStateService, demo_path: Path) -> None:
+def test_snapshot_is_canonical_and_detached(service: StateStore, demo_path: Path) -> None:
     seed(service, demo_path)
     as_of = datetime.fromisoformat("2026-09-12T23:59:00+08:00")
     first = service.create_snapshot(as_of)

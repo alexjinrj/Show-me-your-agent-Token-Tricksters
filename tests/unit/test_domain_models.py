@@ -6,13 +6,13 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from core import (
+from domain import (
     BusinessObject,
     Customer,
+    DataSnapshot,
     ScenarioEvent,
     SimulationRunResult,
-    SnapshotBundle,
-    SnapshotManifest,
+    SnapshotMeta,
     SnapshotRecord,
     canonical_data,
     canonical_hash,
@@ -100,7 +100,7 @@ def test_business_object_enforces_process_and_positive_quantity() -> None:
 
 
 def test_snapshot_records_are_sorted_and_unique() -> None:
-    manifest = SnapshotManifest(
+    manifest = SnapshotMeta(
         snapshot_id=UUIDS["snapshot"],
         company_id=UUIDS["company"],
         as_of_time=NOW,
@@ -114,17 +114,17 @@ def test_snapshot_records_are_sorted_and_unique() -> None:
         SnapshotRecord(record_type="customer", record_key="A", data={"active": True}),
     )
 
-    bundle = SnapshotBundle(manifest=manifest, records=records)
+    bundle = DataSnapshot(manifest=manifest, records=records)
     assert [(record.record_type, record.record_key) for record in bundle.records] == [
         ("customer", "A"),
         ("item", "B"),
     ]
     assert canonical_json(bundle) == canonical_json(
-        SnapshotBundle(manifest=manifest, records=tuple(reversed(records)))
+        DataSnapshot(manifest=manifest, records=tuple(reversed(records)))
     )
 
     with pytest.raises(ValidationError, match="must be unique"):
-        SnapshotBundle(manifest=manifest, records=(records[0], records[0]))
+        DataSnapshot(manifest=manifest, records=(records[0], records[0]))
 
 
 def test_canonical_hash_ignores_mapping_order_and_preserves_decimal_semantics() -> None:

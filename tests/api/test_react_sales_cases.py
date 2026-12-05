@@ -84,7 +84,7 @@ class AdaptiveGateway:
 
 def test_ambiguous_react_observe_refine_and_stop_at_missing_history(client: TestClient) -> None:
     runtime = client.app.state.runtime
-    runtime.gateway = AdaptiveGateway(client.app.state.context.base_snapshot_id)
+    runtime.llm_client = AdaptiveGateway(client.app.state.context.base_snapshot_id)
     first = client.post(
         "/api/assistant", json={"message": "先看看销售有没有问题，再考虑方案"}
     ).json()

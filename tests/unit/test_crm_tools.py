@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from interfaces.api.context import DemoContext
-from interfaces.api.settings import Settings
-from tools.crm.service import CRMService
-from tools.crm.tools import CRMAgentTools
+from agent.tools.crm.service import CRMService
+from agent.tools.crm.tools import CRMAgentTools
+from api.context import DemoContext
+from api.settings import Settings
 
 
 @pytest.fixture
@@ -19,7 +19,7 @@ def crm(tmp_path: Path) -> CRMService:
             db_path=tmp_path / "crm.db",
             host="127.0.0.1",
             host_port=8000,
-            demo_data_dir=Path(__file__).parents[2] / "data/load_data/adventureworks_demo",
+            demo_data_dir=Path(__file__).parents[2] / "datasets/adventureworks_demo",
         )
     )
     return context.crm

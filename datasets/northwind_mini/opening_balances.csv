@@ -1,0 +1,7 @@
+account_code,amount,currency,business_timestamp,data_origin,source_record_id
+CASH,50000.00,SGD,2026-09-12T23:59:00+08:00,synthetic,nwbal:1
+ACCOUNTS_RECEIVABLE,15000.00,SGD,2026-09-12T23:59:00+08:00,synthetic,nwbal:2
+ACCOUNTS_PAYABLE,12000.00,SGD,2026-09-12T23:59:00+08:00,synthetic,nwbal:3
+REVENUE,95000.00,SGD,2026-09-12T23:59:00+08:00,synthetic,nwbal:4
+COST_OF_GOODS_SOLD,52000.00,SGD,2026-09-12T23:59:00+08:00,synthetic,nwbal:5
+INVENTORY,18000.00,SGD,2026-09-12T23:59:00+08:00,synthetic,nwbal:6

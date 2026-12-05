@@ -3,19 +3,17 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
-from agent_runtime import RegisteredTool, RuntimeToolResult, ToolRegistry
-from agent_runtime.inventory_registry import (
-    register_inventory_tools,
-)
-from agent_runtime.sales_registry import (
+from agent import RegisteredTool, RuntimeToolResult, ToolRegistry
+from agent.tools.catalog import (
     EXCEPTION_TOOLS,
     SCENARIO_TOOLS,
     build_sales_tool_registry,
+    register_inventory_tools,
 )
-from tools.inventory import (
+from agent.tools.inventory import (
     InventoryAgentTools,
 )
-from tools.sales import SalesAgentTools
+from agent.tools.sales import SalesAgentTools
 
 
 def test_registry_catalog_groups_and_dispatch() -> None:

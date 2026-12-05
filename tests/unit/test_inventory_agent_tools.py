@@ -5,32 +5,32 @@ from typing import Any
 
 import pytest
 
-import tools.inventory.tools as inventory_tools_module
-from core.models import (
-    ScenarioEvent,
-    SimulationRunResult,
-    SnapshotBundle,
-    SnapshotManifest,
-    SnapshotRecord,
-)
-from enterprise_state.database import (
+import agent.tools.inventory.tools as inventory_tools_module
+from agent.tools.inventory.tools import InventoryAgentTools
+from db.database import (
     create_schema,
     make_engine,
 )
-from tools.inventory.tools import InventoryAgentTools
+from domain.models import (
+    DataSnapshot,
+    ScenarioEvent,
+    SimulationRunResult,
+    SnapshotMeta,
+    SnapshotRecord,
+)
 
 SNAPSHOT_ID = "00000000-0000-0000-0000-000000000001"
 NOW = datetime(2026, 9, 12, tzinfo=UTC)
 
 
 class FakeActualState:
-    def __init__(self, snapshot: SnapshotBundle) -> None:
+    def __init__(self, snapshot: DataSnapshot) -> None:
         self.snapshot = snapshot
 
     def load_snapshot(
         self,
         snapshot_id: str,
-    ) -> SnapshotBundle:
+    ) -> DataSnapshot:
         assert snapshot_id == SNAPSHOT_ID
         return self.snapshot
 
@@ -59,9 +59,9 @@ class FakeStrategyResult:
         }
 
 
-def build_snapshot() -> SnapshotBundle:
-    return SnapshotBundle(
-        manifest=SnapshotManifest(
+def build_snapshot() -> DataSnapshot:
+    return DataSnapshot(
+        manifest=SnapshotMeta(
             snapshot_id=SNAPSHOT_ID,
             company_id="SG-SME-001",
             as_of_time=NOW,
@@ -117,7 +117,7 @@ def build_snapshot() -> SnapshotBundle:
 
 
 def build_agent_tools(
-    snapshot: SnapshotBundle,
+    snapshot: DataSnapshot,
 ) -> InventoryAgentTools:
     tools = object.__new__(
         InventoryAgentTools
@@ -174,7 +174,7 @@ def test_compares_replenishment_strategies(
     observed: dict[str, Any] = {}
 
     def fake_strategy_analysis(
-        received_snapshot: SnapshotBundle,
+        received_snapshot: DataSnapshot,
         *,
         horizon_days: int,
         random_seed: int,

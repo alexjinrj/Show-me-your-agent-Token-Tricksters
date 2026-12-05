@@ -1,0 +1,6 @@
+order_number,supplier_number,sku,quantity,unit_cost,order_date,due_date,status,priority,data_origin,source_record_id
+NW-PO-01,NW-EXOTIC,NW-CHAI,50,9.5000,2026-08-01T08:30:00+08:00,2026-08-14T18:00:00+08:00,received,0,derived,nwpo:1
+NW-PO-02,NW-EXOTIC,NW-CHANG,40,11.2000,2026-08-03T08:30:00+08:00,2026-08-16T18:00:00+08:00,received,0,derived,nwpo:2
+NW-PO-03,NW-EXOTIC,NW-ANISEED,30,6.0000,2026-08-05T08:30:00+08:00,2026-08-18T18:00:00+08:00,received,0,derived,nwpo:3
+NW-PO-04,NW-TOKYO,NW-IKURA,25,21.0000,2026-08-10T08:30:00+08:00,2026-08-24T18:00:00+08:00,received,0,derived,nwpo:4
+NW-PO-05,NW-CAJUN,NW-GUMBO,20,12.5000,2026-09-08T08:30:00+08:00,2026-09-22T18:00:00+08:00,received,1,derived,nwpo:5

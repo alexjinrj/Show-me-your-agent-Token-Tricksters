@@ -5,8 +5,8 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from tools.sales.analysis import evaluate_sales_metrics
-from tools.sales.contracts import AnalyzeBacklogInput
+from agent.tools.sales.analysis import evaluate_sales_metrics
+from agent.tools.sales.contracts import AnalyzeBacklogInput
 
 
 def metric(baseline: str, alternative: str) -> dict[str, Decimal]:

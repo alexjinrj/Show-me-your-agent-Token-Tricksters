@@ -2,7 +2,7 @@ import csv
 from decimal import Decimal
 from pathlib import Path
 
-from tools.inventory.reorder import (
+from agent.tools.inventory.reorder import (
     build_reorder_recommendations,
 )
 
@@ -119,8 +119,7 @@ def test_demo_data_has_expected_reorder_skus() -> None:
 
     data_dir = (
         project_root
-        / "data"
-        / "load_data"
+        / "datasets"
         / "adventureworks_demo"
     )
 

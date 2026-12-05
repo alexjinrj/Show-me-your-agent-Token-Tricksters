@@ -5,9 +5,9 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from core.models import SnapshotBundle
-from interfaces.api.context import DemoContext
-from interfaces.api.settings import Settings
+from api.context import DemoContext
+from api.settings import Settings
+from domain.models import DataSnapshot
 
 
 def test_full_demo_flow(client: TestClient) -> None:
@@ -84,8 +84,8 @@ def test_full_demo_flow(client: TestClient) -> None:
 def test_simulation_receives_immutable_detached_snapshot(settings: Settings) -> None:
     context = DemoContext.bootstrap(settings)
     bundle = context.base_snapshot()
-    # The simulation is handed a SnapshotBundle, never a writable ORM Session.
-    assert isinstance(bundle, SnapshotBundle)
+    # The simulation is handed a DataSnapshot, never a writable ORM Session.
+    assert isinstance(bundle, DataSnapshot)
     assert not isinstance(bundle, Session)
     # Frozen pydantic model: cannot be mutated in place.
     with pytest.raises(ValidationError):

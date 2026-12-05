@@ -1,0 +1,7 @@
+sku,name,standard_cost,list_price,reorder_point,active,business_timestamp,data_origin,source_record_id
+KB-M87,Mechanical Keyboard TKL (Brown Switch),45.0000,89.0000,15,true,2026-09-12T23:59:00+08:00,synthetic,item:001
+MO-W10,Ergonomic Wireless Mouse,18.5000,39.9000,20,true,2026-09-12T23:59:00+08:00,synthetic,item:002
+HP-ANC,Active Noise Cancelling Headset,68.0000,149.0000,10,true,2026-09-12T23:59:00+08:00,synthetic,item:003
+CH-E01,Ergonomic Mesh Task Chair,140.0000,299.0000,5,true,2026-09-12T23:59:00+08:00,synthetic,item:004
+MN-4K27,27-inch 4K IPS Monitor,210.0000,429.0000,8,true,2026-09-12T23:59:00+08:00,synthetic,item:005
+USBC-HUB,8-in-1 Aluminum USB-C Hub,15.0000,34.5000,25,true,2026-09-12T23:59:00+08:00,synthetic,item:006

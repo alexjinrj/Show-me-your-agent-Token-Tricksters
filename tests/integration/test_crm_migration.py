@@ -9,14 +9,14 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect, text
 
-from enterprise_state.database import make_engine, sqlite_url
-from enterprise_state.models import CRMProposalRow
+from db.database import make_engine, sqlite_url
+from db.models import CRMProposalRow
 
 
 def test_crm_migrations_preserve_legacy_review_records(tmp_path: Path) -> None:
     root = Path(__file__).parents[2]
-    config = Config(str(root / "alembic.ini"))
-    config.set_main_option("script_location", str(root / "migrations"))
+    config = Config(str(root / "src/db/alembic.ini"))
+    config.set_main_option("script_location", str(root / "src/db/migrations"))
     url = sqlite_url(tmp_path / "crm-migration.db")
     config.set_main_option("sqlalchemy.url", url)
     command.upgrade(config, "0004_agent_runs")
@@ -72,8 +72,8 @@ def test_migration_cli_previews_without_writing_and_applies_configured_database(
 ) -> None:
     root = Path(__file__).parents[2]
     database = tmp_path / "new-directory" / "configured.db"
-    env = {**os.environ, "BC_DB_PATH": str(database)}
-    argv = [sys.executable, str(root / "scripts/migrate_runtime.py")]
+    env = {**os.environ, "BC_DB_PATH": str(database), "PYTHONPATH": str(root / "src")}
+    argv = [sys.executable, "-m", "cli.main", "migrate"]
     preview = subprocess.run(
         argv, cwd=root, env=env, capture_output=True, text=True, timeout=30, check=True
     )
@@ -94,10 +94,12 @@ def test_migration_cli_previews_without_writing_and_applies_configured_database(
     try:
         with engine.connect() as db:
             assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-                "0006_crm_runtime_evidence"
+                "0008_custom_tables"
             )
         assert "evidence" in {
             column["name"] for column in inspect(engine).get_columns("crm_proposals")
         }
+        assert "coordinator_work_items" in inspect(engine).get_table_names()
+        assert "custom_tables" in inspect(engine).get_table_names()
     finally:
         engine.dispose()

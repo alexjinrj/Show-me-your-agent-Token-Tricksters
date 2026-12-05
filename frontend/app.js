@@ -9,19 +9,27 @@ const state = {
   chatBusy: false,
   events: [],
   processes: [],
+  operationModel: null,
+  tracedObjectNumber: null,
+  dataTables: [],
+  dataSchemas: null,
+  activeTableId: "sales_orders",
+  tableSearch: "",
+  tableFilter: "",
+  tableSortKey: null,
+  tableSortDir: "asc",
+  tablePage: 1,
+  tablePageSize: "15",
+  biView: "both",
+  nodeObjects: {},
+  resourceCapacities: {},
+  selectedProcessId: null,
+  selectedNodeId: null,
+  editingRowKey: null,
+  editingTableId: null,
   lastRun: null,
   baselineSessionId: null,
   baselineRunId: null,
-  crmComplaintId: null,
-  crmComplaint: null,
-  crmSource: null,
-  inventoryCandidateRequest: 0,
-  inventoryStrategyRequest: 0,
-  inventoryStrategyBusy: false,
-  inventoryStrategyHasResult: false,
-  uploadCsvText: null,
-  uploadInspection: null,
-  uploadCommitEnabled: false,
   playback: { timer: null, index: 0, trace: [], hours: [] },
 };
 
@@ -61,92 +69,1090 @@ function el(tag, className, text) {
   return node;
 }
 
-// ---- Process flows (Task 7) --------------------------------------------------
+// ---- OOP Process Operation Model (Queues, Pools & Object Journeys) -----------
 
-function renderProcesses(data) {
-  state.processes = data.processes;
+const ROLE_TONES = {
+  sales_staff: "role-sales",
+  finance_staff: "role-finance",
+  warehouse_staff: "role-warehouse",
+  purchasing_staff: "role-purchasing",
+};
+
+const WORKLOAD_TONES = {
+  blocked: "tone-bad",
+  bottleneck: "tone-warn",
+  active: "tone-good",
+  flowing: "tone-info",
+  idle: "tone-neutral",
+};
+
+function tableWriteHeaders() {
+  const token = document.getElementById("data-upload-token")?.value?.trim();
+  return token ? { "X-Upload-Token": token } : {};
+}
+
+async function refreshAllData() {
+  await Promise.all([loadReference(), loadOverview()]);
+}
+
+function renderOperationModelSummary(model) {
+  const container = document.getElementById("operation-model-summary");
+  if (!container || !model) return;
+  container.innerHTML = "";
+  const s = model.summary || {};
+
+  const metricsStrip = el("div", "op-model-metrics");
+  [
+    ["OOP Objects", formatNumber(s.total_objects || 0)],
+    ["In Active Queues", formatNumber(s.active_in_queues || 0)],
+    ["Blocked at Gates", formatNumber(s.blocked_objects || 0), s.blocked_objects ? "critical" : ""],
+    ["Completed", formatNumber(s.completed_objects || 0)],
+    ["Queued Work Hours", `${formatNumber(s.total_queued_work_hours || 0, 1)}h`],
+    ["Top Bottleneck", s.top_bottleneck ? humanize(s.top_bottleneck.split(".").pop()) : "None"],
+  ].forEach(([label, value, tone = ""]) => {
+    const stat = el("div", `op-model-stat ${tone}`.trim());
+    stat.appendChild(el("strong", null, value));
+    stat.appendChild(el("span", null, label));
+    metricsStrip.appendChild(stat);
+  });
+  container.appendChild(metricsStrip);
+
+  // Shared Resource Pools & Shared Inventory Gate Bridge
+  const poolsGrid = el("div", "op-pools-grid");
+
+  const resCard = el("section", "op-pool-card");
+  resCard.appendChild(el("h4", null, "Shared Resource Pool Load (Across Processes)"));
+  const resBars = el("div", "op-pool-list");
+  (model.resource_pools || []).forEach((pool) => {
+    const row = el("div", "op-pool-row");
+    const head = el("div", "op-pool-head");
+    head.appendChild(el("b", null, `${humanize(pool.resource_type)} (${formatNumber(pool.capacity_units)} units)`));
+    const drainTxt = pool.estimated_drain_hours != null
+      ? `~${formatNumber(pool.estimated_drain_hours, 1)}h drain`
+      : "No capacity";
+    head.appendChild(el("span", "mono muted", `${formatNumber(pool.queued_objects)} queued · ${formatNumber(pool.queued_work_hours, 1)}h work · ${drainTxt}`));
+    row.appendChild(head);
+    const track = el("div", "distribution-track");
+    const fill = el("div", `distribution-fill ${pool.blocked_objects ? "critical" : ""}`.trim());
+    const pct = pool.estimated_drain_hours != null ? Math.min(100, Math.max(4, Number(pool.estimated_drain_hours) * 12)) : 0;
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+    row.appendChild(track);
+    resBars.appendChild(row);
+  });
+  resCard.appendChild(resBars);
+  poolsGrid.appendChild(resCard);
+
+  const invCard = el("section", "op-pool-card");
+  invCard.appendChild(el("h4", null, "Shared Inventory Stock Gate (O2C Demand vs P2P Supply)"));
+  const invList = el("div", "op-inv-gate-list");
+  const sortedInv = [...(model.inventory_pool || [])].sort((a, b) => Number(a.net_after_queue) - Number(b.net_after_queue));
+  sortedInv.slice(0, 8).forEach((item) => {
+    const row = el("div", `op-inv-gate-row status-${item.status}`);
+    const left = el("div", "op-inv-gate-left");
+    left.appendChild(el("b", "mono", item.sku));
+    left.appendChild(el("span", "muted", item.item_name));
+    row.appendChild(left);
+    const right = el("div", "op-inv-gate-right mono");
+    const netNum = Number(item.net_after_queue);
+    const netLabel = netNum < 0 ? `SHORT ${formatNumber(Math.abs(netNum))}` : `Net +${formatNumber(netNum)}`;
+    right.appendChild(el("span", null, `Stock ${formatNumber(item.on_hand)} · Queued ${formatNumber(item.queued_o2c_demand)}`));
+    const pill = el("span", `status-pill ${item.status === "shortage" ? "tone-bad" : item.status === "low" ? "tone-warn" : "tone-good"}`, netLabel);
+    right.appendChild(pill);
+    row.appendChild(right);
+    invList.appendChild(row);
+  });
+  invCard.appendChild(invList);
+  poolsGrid.appendChild(invCard);
+
+  container.appendChild(poolsGrid);
+}
+
+function renderOopObjectTracer(model) {
+  const container = document.getElementById("oop-object-tracer");
+  if (!container || !model) return;
+  container.innerHTML = "";
+  const objects = model.objects || [];
+  if (!objects.length) {
+    container.appendChild(el("p", "muted", "No Sales Order or Purchase Order OOP objects loaded."));
+    return;
+  }
+
+  if (!state.tracedObjectNumber || !objects.some((o) => o.object_number === state.tracedObjectNumber)) {
+    const blockedOrBacklog = objects.find((o) => o.blocking_reason || o.status === "backlog");
+    state.tracedObjectNumber = (blockedOrBacklog || objects[0]).object_number;
+  }
+  const activeObj = objects.find((o) => o.object_number === state.tracedObjectNumber);
+
+  const bar = el("div", "tracer-bar");
+  const selectWrap = el("label", "tracer-select-label");
+  selectWrap.appendChild(el("span", null, "Trace OOP Object Journey"));
+  const select = document.createElement("select");
+  select.id = "oop-tracer-select";
+  objects.forEach((obj) => {
+    const opt = document.createElement("option");
+    opt.value = obj.object_number;
+    const flag = obj.blocking_reason ? " [BLOCKED]" : obj.status === "backlog" ? " [BACKLOG]" : "";
+    opt.textContent = `${obj.object_number} · ${obj.sku} × ${formatNumber(obj.quantity)} · ${obj.current_node_id}${flag}`;
+    if (obj.object_number === state.tracedObjectNumber) opt.selected = true;
+    select.appendChild(opt);
+  });
+  select.addEventListener("change", (e) => selectTracedObject(e.target.value));
+  selectWrap.appendChild(select);
+  bar.appendChild(selectWrap);
+
+  if (activeObj) {
+    const meta = el("div", "tracer-object-card");
+    meta.appendChild(el("span", "status-pill tone-neutral", humanize(activeObj.object_type)));
+    meta.appendChild(el("b", "mono", activeObj.object_number));
+    meta.appendChild(el("span", null, `${activeObj.party_name} · ${activeObj.sku} × ${formatNumber(activeObj.quantity)} (${formatSgd(activeObj.amount)})`));
+    meta.appendChild(el("span", `status-pill ${statusPillTone(activeObj.status)}`, `${humanize(activeObj.status)} @ ${activeObj.current_node_id}`));
+    if (activeObj.blocking_reason) {
+      meta.appendChild(el("span", "status-pill tone-bad", activeObj.blocking_reason));
+    }
+    if (activeObj.linked_pos?.length) {
+      meta.appendChild(el("span", "status-pill tone-info", `PO: ${activeObj.linked_pos.join(", ")}`));
+    }
+    const moveBtn = el("button", "secondary-button-dark", "Move / Edit Order");
+    moveBtn.type = "button";
+    moveBtn.addEventListener("click", () => openObjectEditorByNumber(activeObj));
+    meta.appendChild(moveBtn);
+    bar.appendChild(meta);
+  }
+  container.appendChild(bar);
+}
+
+function selectTracedObject(objectNumber) {
+  state.tracedObjectNumber = objectNumber;
+  renderOopObjectTracer(state.operationModel);
+  applyTracedObjectHighlights();
+  const obj = (state.operationModel?.objects || []).find((o) => o.object_number === objectNumber);
+  if (obj) {
+    const lane = (state.operationModel?.lanes || []).find((l) => l.process_id === obj.process_id);
+    const queue = lane?.queues?.find((q) => q.node_id === obj.current_node_id);
+    if (lane && queue) selectProcessNode(lane, queue);
+  }
+}
+
+function applyTracedObjectHighlights() {
+  const obj = (state.operationModel?.objects || []).find((o) => o.object_number === state.tracedObjectNumber);
+  const statuses = obj?.step_statuses || {};
+  document.querySelectorAll(".node-chain").forEach((chain) => {
+    const isTargetProcess = obj && chain.dataset.processId === obj.process_id;
+    chain.querySelectorAll(".node").forEach((btn) => {
+      const st = isTargetProcess ? statuses[btn.dataset.nodeId] : null;
+      btn.classList.toggle("trace-completed", st === "completed");
+      btn.classList.toggle("trace-queued", st === "queued");
+      btn.classList.toggle("trace-blocked", st === "blocked");
+      btn.classList.toggle("trace-upcoming", st === "upcoming");
+    });
+  });
+}
+
+function openObjectEditorByNumber(obj) {
+  const tableId = obj.object_type === "sales_order" ? "sales_orders" : "purchase_orders";
+  const table = state.dataTables.find((t) => t.id === tableId);
+  const row = table?.rows?.find((r) => r.order_number === obj.object_number);
+  if (table && row) {
+    openRowEditor(table, row);
+  }
+}
+
+function selectProcessNode(lane, queue) {
+  state.selectedProcessId = lane.process_id;
+  state.selectedNodeId = queue.node_id;
+  document.querySelectorAll(".node-chain .node").forEach((btn) => {
+    const isSelected =
+      btn.dataset.nodeId === queue.node_id &&
+      btn.closest?.(".node-chain")?.dataset.processId === lane.process_id;
+    btn.classList.toggle("selected", Boolean(isSelected));
+  });
+  renderNodeDetail(lane, queue);
+}
+
+function renderProcesses(processesPayload, operationModel) {
+  state.processes = processesPayload?.processes || [];
+  state.operationModel = operationModel || null;
+  renderOperationModelSummary(operationModel);
+  renderOopObjectTracer(operationModel);
+
   const container = document.getElementById("process-flows");
   container.innerHTML = "";
-  for (const process of data.processes) {
-    const wrap = el("details", "process-flow process-flow-compact");
-    const activities = process.activities || process.nodes;
+  let defaultSelection = null;
+
+  const lanes = operationModel?.lanes || [];
+  for (const lane of lanes) {
+    const wrap = el("details", "process-flow");
+    wrap.open = true;
+    const queues = lane.queues || [];
+
     const summary = el("summary", "process-summary");
-    const summaryCopy = el("span");
-    summaryCopy.appendChild(el("b", null, process.label));
-    summaryCopy.appendChild(el("small", null, process.process_id));
+    const summaryCopy = el("span", "process-summary-copy");
+    summaryCopy.appendChild(el("b", null, lane.label));
+    summaryCopy.appendChild(
+      el(
+        "small",
+        null,
+        `${lane.process_id} · object: ${lane.primary_object_type} · ${formatNumber(lane.object_count)} total objects · ${formatNumber(lane.active_in_queues)} in queues · ${formatNumber(lane.completed_count)} completed`
+      )
+    );
     summary.appendChild(summaryCopy);
-    summary.appendChild(el("span", "process-count", `${activities.length} steps`));
+
+    const summaryBadges = el("span", "process-summary-badges");
+    summaryBadges.appendChild(el("span", "process-count", `${queues.length} nodes`));
+    if (lane.blocked_count > 0) {
+      summaryBadges.appendChild(el("span", "status-pill tone-bad", `${lane.blocked_count} blocked`));
+    }
+    if (lane.active_in_queues > 0) {
+      summaryBadges.appendChild(el("span", "process-live-pill", `${formatNumber(lane.active_in_queues)} queued`));
+    }
+    summary.appendChild(summaryBadges);
     wrap.appendChild(summary);
+
     const chain = el("div", "node-chain");
-    chain.dataset.processId = process.process_id;
-    activities.forEach((node, index) => {
-      const nodeEl = el("button", "node");
+    chain.dataset.processId = lane.process_id;
+
+    queues.forEach((queue, index) => {
+      if (!defaultSelection && (queue.blocked_count > 0 || queue.queue_depth > 0)) {
+        defaultSelection = { lane, queue };
+      }
+      if (
+        state.selectedProcessId === lane.process_id &&
+        state.selectedNodeId === queue.node_id
+      ) {
+        defaultSelection = { lane, queue };
+      }
+
+      const roleTone = ROLE_TONES[queue.resource_type] || "role-auto";
+      const nodeEl = el("button", `node ${roleTone} workload-${queue.workload_status}`);
       nodeEl.type = "button";
-      nodeEl.dataset.nodeId = node.id;
-      nodeEl.appendChild(el("div", "node-id", node.id));
-      const duration = node.duration.kind === "fixed"
-        ? `${node.duration.hours}h`
-        : node.duration.kind === "parameter"
-          ? `parameter: ${node.duration.parameter}`
-          : `until: ${node.duration.field}`;
-      nodeEl.appendChild(el("div", "node-resource", `${node.resource || "no constrained resource"} · ${duration}`));
-      nodeEl.addEventListener("click", () => renderNodeDetail(process, node));
+      nodeEl.dataset.nodeId = queue.node_id;
+
+      const topRow = el("div", "node-top-row");
+      topRow.appendChild(el("span", "node-step-num", String(index + 1).padStart(2, "0")));
+      topRow.appendChild(
+        el("span", `status-pill ${WORKLOAD_TONES[queue.workload_status] || "tone-neutral"}`, queue.workload_status.toUpperCase())
+      );
+      nodeEl.appendChild(topRow);
+
+      nodeEl.appendChild(el("div", "node-label", queue.label));
+      nodeEl.appendChild(el("div", "node-id mono", queue.node_id));
+
+      // Queue & Throughput Box
+      const qBox = el("div", "node-queue-box");
+      const qRow1 = el("div", "nq-row");
+      qRow1.appendChild(el("span", null, `Queue: ${formatNumber(queue.queue_depth)}`));
+      qRow1.appendChild(el("span", "muted", `Passed: ${formatNumber(queue.passed_count)}`));
+      qBox.appendChild(qRow1);
+
+      const qRow2 = el("div", "nq-row mono");
+      if (queue.queue_depth > 0) {
+        const drainTxt = queue.estimated_drain_hours != null ? `Drain ~${formatNumber(queue.estimated_drain_hours, 1)}h` : queue.duration_label;
+        qRow2.appendChild(el("span", null, formatSgd(queue.queued_value_sgd)));
+        qRow2.appendChild(el("span", null, drainTxt));
+      } else if (queue.completed_count > 0) {
+        qRow2.appendChild(el("span", null, `Completed: ${formatNumber(queue.completed_count)}`));
+      } else {
+        qRow2.appendChild(el("span", "muted", queue.duration_label));
+      }
+      qBox.appendChild(qRow2);
+      nodeEl.appendChild(qBox);
+
+      // Mini OOP queue chips right inside the node
+      if ((queue.queued_objects || []).length > 0) {
+        const stack = el("div", "node-mini-stack");
+        queue.queued_objects.slice(0, 3).forEach((obj) => {
+          stack.appendChild(
+            el(
+              "span",
+              `mini-q-chip mono ${obj.blocking_reason ? "blocked" : obj.status === "backlog" ? "backlog" : ""}`.trim(),
+              `${obj.object_number} (${formatNumber(obj.quantity)})`
+            )
+          );
+        });
+        if (queue.queued_objects.length > 3) {
+          stack.appendChild(el("span", "mini-q-more", `+${queue.queued_objects.length - 3}`));
+        }
+        nodeEl.appendChild(stack);
+      }
+
+      const resourceText = queue.resource_type
+        ? `${humanize(queue.resource_type)} · ${formatNumber(queue.capacity_units)}u`
+        : "Automated / Wait";
+      nodeEl.appendChild(el("div", "node-resource", resourceText));
+
+      const tags = el("div", "node-tags");
+      if (queue.touches_inventory) tags.appendChild(el("span", "node-tag tag-inv", "Inventory"));
+      if (queue.has_stock_gate) tags.appendChild(el("span", "node-tag tag-wait", "Stock Gate"));
+      if ((queue.financial_effects || []).length > 0) {
+        tags.appendChild(el("span", "node-tag tag-fin", "Dr/Cr Ledger"));
+      }
+      if (tags.children.length > 0) nodeEl.appendChild(tags);
+
+      nodeEl.addEventListener("click", () => selectProcessNode(lane, queue));
       chain.appendChild(nodeEl);
-      if (index < activities.length - 1) {
-        chain.appendChild(el("span", "arrow", "→"));
+
+      if (index < queues.length - 1) {
+        const connector = el("div", "node-connector");
+        connector.appendChild(el("span", "arrow", "→"));
+        const flowCount = queue.passed_count;
+        if (flowCount > 0) {
+          connector.appendChild(el("small", "connector-flow mono", String(flowCount)));
+        }
+        chain.appendChild(connector);
       }
     });
     wrap.appendChild(chain);
     container.appendChild(wrap);
   }
+
+  if (!defaultSelection && lanes[0]?.queues?.[0]) {
+    defaultSelection = { lane: lanes[0], queue: lanes[0].queues[0] };
+  }
+  if (defaultSelection) {
+    selectProcessNode(defaultSelection.lane, defaultSelection.queue);
+  }
+  applyTracedObjectHighlights();
 }
 
-function renderNodeDetail(process, node) {
-  const transitions = node.next.length
-    ? node.next.map((item) => {
-        const conditions = item.conditions?.length
-          ? ` [when: ${item.conditions.map((condition) => `${condition.left} ${condition.operator}`).join(" & ")}]`
-          : "";
-        return `${item.target}${conditions}`;
-      }).join(", ")
-    : "terminal";
-  const effects = node.financial_effects.length
-    ? node.financial_effects
-        .map((item) => `${item.event}: Dr ${item.debit_account} / Cr ${item.credit_account}`)
-        .join("; ")
-    : "none";
-  document.getElementById("node-detail").textContent =
-    `${process.label} · ${node.label} (${node.id})\n` +
-    `Inputs: ${node.inputs.map((item) => `${item.alias}:${item.object_type}`).join(", ")}\n` +
-    `Resource: ${node.resource || "none"}; duration: ${JSON.stringify(node.duration)}\n` +
-    `Next: ${transitions}\n` +
-    `Start event: ${node.on_start ? node.on_start.event_type : "none"}\n` +
-    `Completion event: ${node.on_complete.event_type}\n` +
-    `Operations: ${node.operations.map((item) => `${item.operation} ${item.target}`).join(", ") || "none"}\n` +
-    `Metrics: ${node.operational_metrics.join(", ") || "none"}\n` +
-    `Financial effects: ${effects}`;
+function renderNodeDetail(lane, queue) {
+  const container = document.getElementById("node-detail");
+  container.innerHTML = "";
+  container.classList.remove("muted");
+
+  const header = el("div", "node-detail-header");
+  const titleWrap = el("div");
+  titleWrap.appendChild(el("p", "module-kicker", `${lane.label} · ${queue.node_id}`));
+  titleWrap.appendChild(el("h3", null, `${queue.label} — Node Queue & YAML Rules`));
+  header.appendChild(titleWrap);
+
+  const pills = el("div", "node-detail-pills");
+  pills.appendChild(
+    el("span", `status-pill ${WORKLOAD_TONES[queue.workload_status] || "tone-neutral"}`, queue.workload_status.toUpperCase())
+  );
+  pills.appendChild(
+    el(
+      "span",
+      "badge",
+      queue.resource_type
+        ? `${humanize(queue.resource_type)} · ${formatNumber(queue.capacity_units)} units`
+        : "No constrained resource"
+    )
+  );
+  pills.appendChild(el("span", "badge", queue.duration_label));
+  header.appendChild(pills);
+  container.appendChild(header);
+
+  // Full-width Active OOP Queue Table
+  const queueSection = el("section", "node-detail-card node-queue-panel");
+  const drainDesc = queue.estimated_drain_hours != null
+    ? `${formatNumber(queue.queue_depth)} queued × ${queue.duration_hours}h ÷ ${formatNumber(queue.capacity_units)} units = ~${formatNumber(queue.estimated_drain_hours, 2)}h drain`
+    : `${formatNumber(queue.queue_depth)} queued · ${formatNumber(queue.passed_count)} passed upstream · ${formatNumber(queue.completed_count)} completed`;
+  queueSection.appendChild(el("h4", null, `Active OOP Object Queue (${queue.queue_depth}) · ${drainDesc}`));
+
+  if ((queue.queued_objects || []).length) {
+    const tableWrap = el("div", "scroll-table");
+    const tbl = el("table", "bi-grid-table");
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    ["Object #", "Party", "SKU", "Qty", "Amount", "Status", "Gate / Blockage", "Actions"].forEach((h) =>
+      htr.appendChild(el("th", null, h))
+    );
+    thead.appendChild(htr);
+    tbl.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    queue.queued_objects.forEach((obj) => {
+      const tr = document.createElement("tr");
+      tr.appendChild(el("td", "mono", obj.object_number));
+      tr.appendChild(el("td", null, obj.party_name));
+      tr.appendChild(el("td", "mono", obj.sku));
+      tr.appendChild(el("td", "mono", formatNumber(obj.quantity)));
+      tr.appendChild(el("td", "mono", formatSgd(obj.amount)));
+      const stTd = el("td");
+      stTd.appendChild(el("span", `status-pill ${statusPillTone(obj.status)}`, humanize(obj.status)));
+      tr.appendChild(stTd);
+      const blkTd = el("td");
+      if (obj.blocking_reason) {
+        blkTd.appendChild(el("span", "status-pill tone-bad", obj.blocking_reason));
+        if (obj.linked_pos?.length) {
+          blkTd.appendChild(el("small", "muted mono", ` (PO: ${obj.linked_pos.join(", ")})`));
+        }
+      } else if (Number(obj.overdue_hours) > 0) {
+        blkTd.appendChild(el("span", "status-pill tone-warn", `${formatNumber(obj.overdue_hours, 1)}h overdue`));
+      } else {
+        blkTd.appendChild(el("span", "muted", "Ready"));
+      }
+      tr.appendChild(blkTd);
+
+      const actTd = el("td", "row-actions-cell");
+      const traceBtn = el("button", "mini-action-btn", "Trace");
+      traceBtn.type = "button";
+      traceBtn.addEventListener("click", () => selectTracedObject(obj.object_number));
+      actTd.appendChild(traceBtn);
+      const editBtn = el("button", "mini-action-btn", "Move/Edit");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => openObjectEditorByNumber(obj));
+      actTd.appendChild(editBtn);
+      tr.appendChild(actTd);
+
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    tableWrap.appendChild(tbl);
+    queueSection.appendChild(tableWrap);
+  } else {
+    queueSection.appendChild(
+      el(
+        "p",
+        "muted",
+        queue.passed_count > 0
+          ? `0 queued here now — ${formatNumber(queue.passed_count)} OOP objects already passed through this node.`
+          : queue.completed_count > 0
+            ? `${formatNumber(queue.completed_count)} OOP objects completed at this terminal node.`
+            : "No OOP objects currently queued at this node."
+      )
+    );
+  }
+  container.appendChild(queueSection);
+
+  const grid = el("div", "node-detail-grid");
+
+  // Card 1: Inputs & State Operations
+  const opsCard = el("section", "node-detail-card");
+  opsCard.appendChild(el("h4", null, "YAML Inputs & State Operations"));
+  const inputsList = (queue.inputs || []).map((i) => `${i.alias}: ${i.object_type} (${i.source})`).join(" · ");
+  opsCard.appendChild(el("p", "muted", inputsList || "None"));
+  const opsUl = el("ul", "detail-list");
+  if ((queue.operations || []).length) {
+    queue.operations.forEach((op) => {
+      const text = `${op.operation} ${op.target}` +
+        (op.value !== undefined && op.value !== null ? ` = ${op.value}` : "") +
+        (op.value_from ? ` ← ${op.value_from}` : "") +
+        (op.wait_if_insufficient ? " [waits if stock insufficient]" : "");
+      opsUl.appendChild(el("li", "mono", text));
+    });
+  } else {
+    opsUl.appendChild(el("li", "muted", "No state mutation"));
+  }
+  opsCard.appendChild(opsUl);
+  grid.appendChild(opsCard);
+
+  // Card 2: Events, Transitions & Financial Dr/Cr
+  const finCard = el("section", "node-detail-card");
+  finCard.appendChild(el("h4", null, "Events & Financial Journal Postings"));
+  const transitions = queue.next?.length
+    ? queue.next.map((item) => item.target).join(", ")
+    : "Terminal activity";
+  const flowUl = el("ul", "detail-list");
+  flowUl.appendChild(el("li", null, `Start: ${queue.on_start ? queue.on_start.event_type : "none"} · Complete: ${queue.on_complete?.event_type || "none"}`));
+  flowUl.appendChild(el("li", null, `Next: ${transitions} · Metrics: ${(queue.operational_metrics || []).join(", ") || "none"}`));
+  finCard.appendChild(flowUl);
+  if ((queue.financial_effects || []).length) {
+    const finList = el("div", "fin-postings");
+    queue.financial_effects.forEach((fx) => {
+      const row = el("div", "fin-posting-row");
+      row.appendChild(el("span", "fin-event", fx.event));
+      row.appendChild(el("span", "fin-dr", `Dr ${humanize(fx.debit_account)}`));
+      row.appendChild(el("span", "fin-cr", `Cr ${humanize(fx.credit_account)}`));
+      finList.appendChild(row);
+    });
+    finCard.appendChild(finList);
+  }
+  grid.appendChild(finCard);
+
+  container.appendChild(grid);
+}
+
+// ---- Power BI Data Explorer & Full Table Management -------------------------
+
+function formatCellValue(value, colType) {
+  if (value === null || value === undefined || value === "") return "—";
+  if (colType === "sgd") return formatSgd(value);
+  if (colType === "number") return formatNumber(value, String(value).includes(".") ? 2 : 0);
+  if (colType === "boolean") return value ? "Active" : "Inactive";
+  if (colType === "date") {
+    const d = new Date(String(value));
+    if (!Number.isNaN(d.getTime())) {
+      return new Intl.DateTimeFormat("en-SG", {
+        dateStyle: "medium",
+        timeZone: "Asia/Singapore",
+      }).format(d);
+    }
+  }
+  return String(value);
+}
+
+function statusPillTone(value) {
+  const val = String(value || "").toLowerCase();
+  if (["backlog", "low_stock", "critical", "high", "synthetic", "credit_review", "picking"].includes(val)) return "tone-warn";
+  if (["out_of_stock", "rejected", "error"].includes(val)) return "tone-bad";
+  if (["paid", "shipped", "received", "healthy", "source", "approved", "invoiced"].includes(val)) return "tone-good";
+  return "tone-neutral";
+}
+
+function setBiView(view) {
+  state.biView = view;
+  const charts = document.getElementById("bi-charts-section");
+  const explorer = document.getElementById("data-explorer-panel");
+  if (charts) charts.hidden = view === "tables";
+  if (explorer) explorer.hidden = view === "charts";
+  document.querySelectorAll("[data-bi-view]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.biView === view);
+  });
+}
+
+function renderUploadGuide() {
+  const panel = document.getElementById("upload-guide-panel");
+  if (!panel || !state.dataSchemas) return;
+  panel.innerHTML = "";
+  const header = el("div", "guide-header");
+  header.appendChild(el("h3", null, "What Can You Upload?"));
+  header.appendChild(el("p", "muted", state.dataSchemas.custom_table_rules?.note || ""));
+  panel.appendChild(header);
+
+  const grid = el("div", "guide-grid");
+  (state.dataSchemas.canonical_tables || []).forEach((spec) => {
+    const card = el("div", "guide-card");
+    const top = el("div", "guide-card-top");
+    top.appendChild(el("b", null, spec.label));
+    top.appendChild(el("span", "status-pill tone-good", "Feeds Operation Model"));
+    card.appendChild(top);
+    card.appendChild(el("p", "muted", spec.description));
+    card.appendChild(el("p", "mono guide-cols", `Required: ${spec.required_columns.join(", ")}`));
+    const btns = el("div", "guide-card-actions");
+    const tplBtn = el("a", "mini-action-btn", "Download Template");
+    tplBtn.href = `/api/v1/data/tables/${encodeURIComponent(spec.id)}/template`;
+    btns.appendChild(tplBtn);
+    const repBtn = el("button", "mini-action-btn", "Replace CSV");
+    repBtn.type = "button";
+    repBtn.addEventListener("click", () => {
+      selectDataTable(spec.id);
+      openReplaceTableDialog();
+    });
+    btns.appendChild(repBtn);
+    card.appendChild(btns);
+    grid.appendChild(card);
+  });
+  panel.appendChild(grid);
+}
+
+function getFilteredSortedRows(table) {
+  const query = state.tableSearch.trim().toLowerCase();
+  const filterVal = state.tableFilter;
+  const filterKey = table.filter_field;
+
+  let rows = (table.rows || []).filter((row) => {
+    if (filterVal && filterKey && String(row[filterKey] ?? "") !== filterVal) return false;
+    if (!query) return true;
+    return table.columns.some((col) =>
+      String(row[col.key] ?? "").toLowerCase().includes(query)
+    );
+  });
+
+  if (state.tableSortKey) {
+    const col = table.columns.find((c) => c.key === state.tableSortKey);
+    const dir = state.tableSortDir === "desc" ? -1 : 1;
+    rows = [...rows].sort((a, b) => {
+      const av = a[state.tableSortKey];
+      const bv = b[state.tableSortKey];
+      if (col && (col.type === "number" || col.type === "sgd")) {
+        return (Number(av || 0) - Number(bv || 0)) * dir;
+      }
+      return String(av ?? "").localeCompare(String(bv ?? ""), undefined, { numeric: true }) * dir;
+    });
+  }
+  return rows;
+}
+
+function renderDataExplorer(payload) {
+  state.dataTables = payload.tables || [];
+  state.nodeObjects = payload.node_objects || {};
+  state.resourceCapacities = payload.resource_capacities || {};
+
+  const pill = document.getElementById("bi-dataset-pill");
+  const rowsPill = document.getElementById("bi-total-rows-pill");
+  if (pill) pill.textContent = `${payload.dataset_name || "Loaded Dataset"} · ${payload.company_id}`;
+  if (rowsPill) rowsPill.textContent = `${formatNumber(payload.total_rows)} records · ${state.dataTables.length} tables`;
+
+  const cards = document.getElementById("data-table-cards");
+  if (!cards) return;
+  cards.innerHTML = "";
+  state.dataTables.forEach((table) => {
+    const btn = el("button", `data-table-card ${table.id === state.activeTableId ? "active" : ""}`.trim());
+    btn.type = "button";
+    btn.dataset.tableId = table.id;
+    const head = el("div", "dtc-top");
+    head.appendChild(el("span", "dtc-cat", table.is_custom ? "CUSTOM BI" : table.category));
+    head.appendChild(el("span", "dtc-count mono", `${formatNumber(table.row_count)} rows`));
+    btn.appendChild(head);
+    btn.appendChild(el("strong", null, table.label));
+    const hl = table.headline || {};
+    const hlText = hl.format === "sgd"
+      ? `${hl.label}: ${formatSgd(hl.value)}`
+      : hl.format === "number"
+        ? `${hl.label}: ${formatNumber(hl.value)}`
+        : `${hl.label}: ${hl.value}`;
+    btn.appendChild(el("small", "mono", hlText));
+    btn.addEventListener("click", () => selectDataTable(table.id));
+    cards.appendChild(btn);
+  });
+
+  if (!state.dataTables.some((t) => t.id === state.activeTableId) && state.dataTables.length) {
+    state.activeTableId = state.dataTables[0].id;
+  }
+  renderActiveDataTable();
+}
+
+function selectDataTable(tableId) {
+  state.activeTableId = tableId;
+  state.tableSearch = "";
+  state.tableFilter = "";
+  state.tableSortKey = null;
+  state.tableSortDir = "asc";
+  state.tablePage = 1;
+  const searchEl = document.getElementById("data-table-search");
+  if (searchEl) searchEl.value = "";
+  document.querySelectorAll(".data-table-card").forEach((card) => {
+    card.classList.toggle("active", card.dataset.tableId === tableId);
+  });
+  renderActiveDataTable();
+}
+
+function renderActiveDataTable() {
+  const table = state.dataTables.find((t) => t.id === state.activeTableId);
+  if (!table) return;
+
+  document.getElementById("data-table-title").textContent = `${table.label} (${formatNumber(table.row_count)} rows)`;
+  document.getElementById("data-table-subtitle").textContent = table.description;
+
+  const replaceBtn = document.getElementById("replace-table-csv-btn");
+  const tplBtn = document.getElementById("download-table-template-btn");
+  const delBtn = document.getElementById("delete-table-btn");
+  if (replaceBtn) replaceBtn.hidden = Boolean(table.is_custom);
+  if (tplBtn) tplBtn.hidden = Boolean(table.is_custom);
+  if (delBtn) delBtn.textContent = table.is_custom ? "Delete Table" : "Clear Table";
+
+  const originsEl = document.getElementById("data-table-origins");
+  originsEl.innerHTML = "";
+  Object.entries(table.origins || {}).forEach(([origin, count]) => {
+    originsEl.appendChild(el("span", `status-pill ${statusPillTone(origin)}`, `${origin}: ${formatNumber(count)}`));
+  });
+
+  const kpisEl = document.getElementById("data-table-kpis");
+  kpisEl.innerHTML = "";
+  (table.kpis || []).forEach((kpi) => {
+    const card = el("div", `module-stat ${kpi.tone || ""}`.trim());
+    const val = kpi.format === "sgd"
+      ? formatSgd(kpi.value)
+      : kpi.format === "number"
+        ? formatNumber(kpi.value)
+        : String(kpi.value);
+    card.appendChild(el("strong", null, val));
+    card.appendChild(el("span", null, kpi.label));
+    kpisEl.appendChild(card);
+  });
+
+  const bd = table.breakdown || { title: "Breakdown", format: "number", items: [] };
+  document.getElementById("data-table-chart-title").textContent = bd.title;
+  renderValueBars(
+    "data-table-chart",
+    (bd.items || []).map((item) => [humanize(item.label), item.value, item.tone || ""]),
+    bd.format === "sgd" ? formatSgd : (v) => formatNumber(v)
+  );
+
+  // Populate filter dropdown options
+  const filterSelect = document.getElementById("data-table-filter");
+  const filterKey = table.filter_field;
+  const distinctValues = filterKey
+    ? [...new Set((table.rows || []).map((r) => String(r[filterKey] ?? "")).filter(Boolean))].sort()
+    : [];
+  filterSelect.innerHTML = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = filterKey ? `All ${humanize(filterKey)}` : "All values";
+  filterSelect.appendChild(allOpt);
+  distinctValues.forEach((v) => {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = humanize(v);
+    if (v === state.tableFilter) opt.selected = true;
+    filterSelect.appendChild(opt);
+  });
+
+  const filtered = getFilteredSortedRows(table);
+  const pageSize = state.tablePageSize === "all" ? Math.max(filtered.length, 1) : Number(state.tablePageSize);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  state.tablePage = Math.max(1, Math.min(state.tablePage, totalPages));
+  const start = (state.tablePage - 1) * pageSize;
+  const pageRows = filtered.slice(start, start + pageSize);
+
+  document.getElementById("data-table-meta").textContent =
+    `${formatNumber(filtered.length)} matching · page ${state.tablePage}/${totalPages}`;
+  document.getElementById("data-table-prev").disabled = state.tablePage <= 1;
+  document.getElementById("data-table-next").disabled = state.tablePage >= totalPages;
+
+  const grid = document.getElementById("data-table-grid");
+  grid.innerHTML = "";
+  if (!pageRows.length) {
+    grid.appendChild(el("p", "inventory-empty-state", "No rows match your current filter (or table is empty). Click '+ Add Row' or 'Replace CSV' to populate."));
+    return;
+  }
+
+  const tableEl = el("table", "bi-grid-table");
+  const thead = document.createElement("thead");
+  const headTr = document.createElement("tr");
+  table.columns.forEach((col) => {
+    const isNum = col.type === "number" || col.type === "sgd";
+    const th = el("th", isNum ? "num-col" : "");
+    const sortBtn = el("button", "sort-header-btn", col.label);
+    sortBtn.type = "button";
+    if (state.tableSortKey === col.key) {
+      sortBtn.appendChild(el("span", "sort-ind", state.tableSortDir === "asc" ? " ▲" : " ▼"));
+    }
+    sortBtn.addEventListener("click", () => {
+      if (state.tableSortKey === col.key) {
+        state.tableSortDir = state.tableSortDir === "asc" ? "desc" : "asc";
+      } else {
+        state.tableSortKey = col.key;
+        state.tableSortDir = isNum ? "desc" : "asc";
+      }
+      renderActiveDataTable();
+    });
+    th.appendChild(sortBtn);
+    headTr.appendChild(th);
+  });
+  headTr.appendChild(el("th", null, "Actions"));
+  thead.appendChild(headTr);
+  tableEl.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  pageRows.forEach((row) => {
+    const tr = document.createElement("tr");
+    table.columns.forEach((col) => {
+      const raw = row[col.key];
+      const isNum = col.type === "number" || col.type === "sgd";
+      const td = el("td", isNum ? "mono num-col" : "");
+      if (col.type === "status") {
+        td.appendChild(el("span", `status-pill ${statusPillTone(raw)}`, humanize(raw)));
+      } else if (col.type === "boolean") {
+        td.appendChild(el("span", `status-pill ${raw ? "tone-good" : "tone-neutral"}`, raw ? "Active" : "Inactive"));
+      } else {
+        td.textContent = formatCellValue(raw, col.type);
+      }
+      tr.appendChild(td);
+    });
+    const actTd = el("td", "row-actions-cell");
+    const editBtn = el("button", "mini-action-btn", "Edit");
+    editBtn.type = "button";
+    editBtn.addEventListener("click", () => openRowEditor(table, row));
+    actTd.appendChild(editBtn);
+    const delRowBtn = el("button", "mini-action-btn danger", "Del");
+    delRowBtn.type = "button";
+    delRowBtn.addEventListener("click", () =>
+      runAction(`Deleting row ${row.row_key}…`, () => deleteTableRow(table.id, row.row_key))
+    );
+    actTd.appendChild(delRowBtn);
+    tr.appendChild(actTd);
+    tbody.appendChild(tr);
+  });
+  tableEl.appendChild(tbody);
+  grid.appendChild(tableEl);
+}
+
+function editableFieldsForTable(table) {
+  if (table.is_custom) {
+    return table.columns.map((c) => ({ key: c.key, label: c.label, kind: c.type }));
+  }
+  const map = {
+    sales_orders: [
+      { key: "order_number", label: "Order #", pk: true },
+      { key: "customer_number", label: "Customer #" },
+      { key: "sku", label: "SKU" },
+      { key: "quantity", label: "Quantity", kind: "number" },
+      { key: "unit_price", label: "Unit Price (SGD)", kind: "number" },
+      { key: "status", label: "Process Status (Node)", options: state.dataSchemas?.sales_statuses || ["open", "backlog", "shipped", "paid"] },
+      { key: "priority", label: "Priority", kind: "number", default: "0" },
+      { key: "order_date", label: "Order Date (ISO)" },
+      { key: "due_date", label: "Due Date (ISO)" },
+      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
+    ],
+    purchase_orders: [
+      { key: "order_number", label: "PO #", pk: true },
+      { key: "supplier_number", label: "Supplier #" },
+      { key: "sku", label: "SKU" },
+      { key: "quantity", label: "Quantity", kind: "number" },
+      { key: "unit_cost", label: "Unit Cost (SGD)", kind: "number" },
+      { key: "status", label: "Process Status (Node)", options: state.dataSchemas?.purchase_statuses || ["open", "ordered", "received", "paid"] },
+      { key: "priority", label: "Priority", kind: "number", default: "0" },
+      { key: "order_date", label: "Order Date (ISO)" },
+      { key: "due_date", label: "Due Date (ISO)" },
+      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
+    ],
+    inventory: [
+      { key: "sku", label: "SKU", pk: true },
+      { key: "warehouse", label: "Warehouse", pk: true, default: "SG-WH-01" },
+      { key: "quantity", label: "On-Hand Quantity", kind: "number" },
+      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
+    ],
+    items: [
+      { key: "sku", label: "SKU", pk: true },
+      { key: "name", label: "Product Name" },
+      { key: "standard_cost", label: "Standard Cost", kind: "number" },
+      { key: "list_price", label: "List Price", kind: "number" },
+      { key: "reorder_point", label: "Reorder Point", kind: "number" },
+      { key: "active", label: "Active", options: ["true", "false"] },
+      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
+    ],
+    customers: [
+      { key: "customer_number", label: "Customer #", pk: true },
+      { key: "name", label: "Name" },
+      { key: "active", label: "Active", options: ["true", "false"] },
+      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
+    ],
+    suppliers: [
+      { key: "supplier_number", label: "Supplier #", pk: true },
+      { key: "name", label: "Name" },
+      { key: "active", label: "Active", options: ["true", "false"] },
+      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
+    ],
+    resources: [
+      { key: "resource_type", label: "Resource Role", pk: true, options: ["sales_staff", "warehouse_staff", "finance_staff", "purchasing_staff"] },
+      { key: "process_id", label: "Process", options: ["order_to_cash", "procure_to_pay"] },
+      { key: "node_id", label: "Activity Node ID", pk: true },
+      { key: "capacity_units", label: "Capacity Units", kind: "number" },
+      { key: "effective_at", label: "Effective At (ISO)" },
+      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
+    ],
+    opening_balances: [
+      { key: "account_code", label: "Account Code", pk: true },
+      { key: "amount", label: "Amount (SGD)", kind: "number" },
+      { key: "currency", label: "Currency", default: "SGD" },
+      { key: "data_origin", label: "Origin", options: ["source", "synthetic", "derived"] },
+    ],
+  };
+  return map[table.id] || [];
+}
+
+function openRowEditor(table, existingRow = null) {
+  state.editingTableId = table.id;
+  state.editingRowKey = existingRow ? existingRow.row_key : null;
+  document.getElementById("row-editor-title").textContent = existingRow
+    ? `Edit ${table.label} · ${existingRow.row_key}`
+    : `Add Row to ${table.label}`;
+  document.getElementById("row-editor-status").textContent = "";
+
+  const fieldsWrap = document.getElementById("row-editor-fields");
+  fieldsWrap.innerHTML = "";
+  const fields = editableFieldsForTable(table);
+  fields.forEach((f) => {
+    const label = el("label", null, f.label);
+    const val = existingRow ? existingRow[f.key] : (f.default ?? "");
+    if (f.options) {
+      const sel = document.createElement("select");
+      sel.dataset.fieldKey = f.key;
+      f.options.forEach((optVal) => {
+        const opt = document.createElement("option");
+        opt.value = optVal;
+        opt.textContent = optVal;
+        if (String(val) === String(optVal)) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      if (existingRow && f.pk) sel.disabled = true;
+      label.appendChild(sel);
+    } else {
+      const inp = document.createElement("input");
+      inp.dataset.fieldKey = f.key;
+      inp.value = val !== undefined && val !== null ? String(val) : "";
+      if (f.kind === "number") inp.step = "any";
+      if (existingRow && f.pk) inp.disabled = true;
+      label.appendChild(inp);
+    }
+    fieldsWrap.appendChild(label);
+  });
+  document.getElementById("row-editor-dialog").showModal();
+}
+
+async function saveRowEditor(event) {
+  event.preventDefault();
+  const tableId = state.editingTableId;
+  if (!tableId) return;
+  const rowPayload = {};
+  document.querySelectorAll("#row-editor-fields [data-field-key]").forEach((elNode) => {
+    const val = elNode.value.trim();
+    if (val !== "") rowPayload[elNode.dataset.fieldKey] = val;
+  });
+  const statusEl = document.getElementById("row-editor-status");
+  statusEl.textContent = "Saving row and refreshing snapshot…";
+  const path = state.editingRowKey
+    ? `/api/v1/data/tables/${encodeURIComponent(tableId)}/rows/${encodeURIComponent(state.editingRowKey)}`
+    : `/api/v1/data/tables/${encodeURIComponent(tableId)}/rows`;
+  await api(path, {
+    method: state.editingRowKey ? "PUT" : "POST",
+    headers: tableWriteHeaders(),
+    body: JSON.stringify({ row: rowPayload }),
+  });
+  document.getElementById("row-editor-dialog").close();
+  await refreshAllData();
+}
+
+async function deleteTableRow(tableId, rowKey) {
+  await api(
+    `/api/v1/data/tables/${encodeURIComponent(tableId)}/rows/${encodeURIComponent(rowKey)}`,
+    { method: "DELETE", headers: tableWriteHeaders() }
+  );
+  await refreshAllData();
+}
+
+function openReplaceTableDialog() {
+  const table = state.dataTables.find((t) => t.id === state.activeTableId);
+  if (!table || table.is_custom) return;
+  document.getElementById("replace-table-target").textContent = `${table.label} (${table.id})`;
+  document.getElementById("replace-table-file").value = "";
+  document.getElementById("replace-table-cascade").checked = false;
+  document.getElementById("replace-table-status").textContent = "Select a valid CSV file matching this table's schema.";
+  document.getElementById("replace-table-dialog").showModal();
+}
+
+async function submitReplaceTableCsv(event) {
+  event.preventDefault();
+  const tableId = state.activeTableId;
+  const file = document.getElementById("replace-table-file").files?.[0];
+  if (!file) throw new Error("Choose a CSV file");
+  const csvText = await file.text();
+  const origin = document.getElementById("replace-table-origin").value;
+  const cascade = document.getElementById("replace-table-cascade").checked;
+  const statusEl = document.getElementById("replace-table-status");
+  statusEl.textContent = "Validating and replacing table…";
+  const resp = await api(`/api/v1/data/tables/${encodeURIComponent(tableId)}/csv`, {
+    method: "PUT",
+    headers: tableWriteHeaders(),
+    body: JSON.stringify({ csv_text: csvText, data_origin: origin, cascade }),
+  });
+  if (!resp.result?.replaced) {
+    const issue = resp.result?.validation?.issues?.[0];
+    statusEl.textContent = `Rejected: ${issue?.message || "validation failed"}`;
+    return;
+  }
+  document.getElementById("replace-table-dialog").close();
+  await refreshAllData();
+}
+
+async function submitCustomTable(event) {
+  event.preventDefault();
+  const tableId = document.getElementById("custom-table-id").value.trim();
+  const label = document.getElementById("custom-table-label").value.trim();
+  const desc = document.getElementById("custom-table-desc").value.trim();
+  const file = document.getElementById("custom-table-file").files?.[0];
+  if (!file) throw new Error("Choose a CSV file");
+  const csvText = await file.text();
+  const statusEl = document.getElementById("custom-table-status");
+  statusEl.textContent = "Creating custom table…";
+  const resp = await api("/api/v1/data/tables/custom", {
+    method: "POST",
+    headers: tableWriteHeaders(),
+    body: JSON.stringify({ table_id: tableId, label, description: desc, csv_text: csvText }),
+  });
+  state.activeTableId = resp.result.table_id;
+  document.getElementById("custom-table-dialog").close();
+  await refreshAllData();
+}
+
+async function confirmClearOrDeleteTable() {
+  const table = state.dataTables.find((t) => t.id === state.activeTableId);
+  if (!table) return;
+  const promptText = table.is_custom
+    ? `Delete custom table "${table.label}" permanently?`
+    : `Clear all ${table.row_count} rows from "${table.label}"?`;
+  if (!window.confirm(promptText)) return;
+  try {
+    await api(`/api/v1/data/tables/${encodeURIComponent(table.id)}`, {
+      method: "DELETE",
+      headers: tableWriteHeaders(),
+    });
+  } catch (err) {
+    if (String(err.message).includes("cascade=true") && window.confirm(`${err.message}\n\nClear dependent tables (cascade) as well?`)) {
+      await api(`/api/v1/data/tables/${encodeURIComponent(table.id)}?cascade=true`, {
+        method: "DELETE",
+        headers: tableWriteHeaders(),
+      });
+    } else {
+      throw err;
+    }
+  }
+  await refreshAllData();
+}
+
+async function resetDemoDataset() {
+  const dataset = document.getElementById("dataset-reset-select").value;
+  if (!window.confirm(`Load built-in dataset "${dataset}"? This replaces the 8 canonical tables.`)) {
+    return;
+  }
+  await api("/api/v1/data/reset", {
+    method: "POST",
+    headers: tableWriteHeaders(),
+    body: JSON.stringify({ dataset }),
+  });
+  await refreshAllData();
+}
+
+function exportActiveTableCsv() {
+  const table = state.dataTables.find((t) => t.id === state.activeTableId);
+  if (!table) return;
+  const rows = getFilteredSortedRows(table);
+  const escape = (val) => {
+    const text = String(val ?? "");
+    return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  };
+  const header = table.columns.map((c) => escape(c.key)).join(",");
+  const lines = rows.map((row) => table.columns.map((c) => escape(row[c.key])).join(","));
+  const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${table.id}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 }
 
 async function loadReference() {
-  const [processes, snapshot] = await Promise.all([
+  const [processes, snapshot, tables, schemas, opModel] = await Promise.all([
     api("/api/processes"),
     api("/api/snapshot"),
+    api("/api/v1/data/tables"),
+    api("/api/v1/data/schemas"),
+    api("/api/v1/operation-model"),
   ]);
-  renderProcesses(processes);
+  state.dataSchemas = schemas;
+  renderUploadGuide();
+  renderDataExplorer(tables);
+  renderProcesses(processes, opModel);
+
+  const itemsTable = (tables.tables || []).find((t) => t.id === "items");
+  const firstSku = itemsTable?.rows?.[0]?.sku;
+  if (firstSku) {
+    EVENT_FIELDS.order_arrival[0].value = firstSku;
+    if (!document.getElementById("field-sku")?.dataset.dirty) {
+      renderEventFields();
+    }
+  }
+
   const summary = document.getElementById("snapshot-summary");
-  const source = snapshot.source_manifest;
+  const source = snapshot.source_manifest || {};
   const asOf = new Date(snapshot.manifest.as_of_time);
   const singaporeTime = new Intl.DateTimeFormat("en-SG", {
     dateStyle: "medium",
     timeStyle: "short",
     timeZone: "Asia/Singapore",
   }).format(asOf);
+  const backlogCount = source?.embedded_exception?.backlog_orders;
+  const backlogNote = backlogCount != null ? `${backlogCount} embedded backlog orders · ` : "";
   summary.textContent =
-    `Actual State · ${snapshot.manifest.company_id} · snapshot ${snapshot.manifest.snapshot_id.slice(0, 8)} · ` +
+    `DataSnapshot · ${snapshot.manifest.company_id} · snapshot ${snapshot.manifest.snapshot_id.slice(0, 8)} · ` +
     `${snapshot.counts.business_objects} objects · ${singaporeTime} Singapore ` +
-    `(${asOf.toISOString()} UTC) · ${source.dataset} · ` +
-    `source/derived/synthetic provenance retained · ` +
-    `${source.embedded_exception.backlog_orders} embedded backlog orders · ` +
+    `(${asOf.toISOString()} UTC) · ${source.dataset || "Loaded dataset"} · ` +
+    `source/derived/synthetic provenance retained · ${backlogNote}` +
     `snapshot hash ${snapshot.manifest.content_hash.slice(0, 12)}… · ` +
     `process hash ${processes.content_hash.slice(0, 12)}…`;
 }
@@ -557,8 +1563,12 @@ function renderValueBars(containerId, rows, formatter = (value) => String(value)
   });
 }
 
-function renderOverview(data, sales, inventory, accounting, operations) {
-  const h = data.headline;
+/**
+ * Render the Data & BI executive KPI cards and 4 summary charts from GET /api/overview.
+ */
+function renderOverview(payload) {
+  // Step 1: Populate top headline KPIs from the consolidated snapshot summary.
+  const h = payload.headline;
   renderModuleStats("overview-kpis", [
     ["Current order value", formatSgd(h.current_order_value)],
     ["Sales backlog", formatNumber(h.backlog_count), "attention"],
@@ -567,366 +1577,36 @@ function renderOverview(data, sales, inventory, accounting, operations) {
     ["Derived service cases", formatNumber(h.service_case_count), "attention"],
     ["Overdue orders", formatNumber(h.overdue_orders), "critical"],
   ]);
-  const container = document.getElementById("overview-modules");
-  container.innerHTML = "";
-  data.modules.forEach((item, index) => {
-    const button = el("button", "module-launch");
-    button.type = "button";
-    button.appendChild(el("span", "module-launch-number", String(index + 1).padStart(2, "0")));
-    const copy = el("span", "module-launch-copy");
-    copy.appendChild(el("b", null, item.label));
-    copy.appendChild(el("small", null, item.signal));
-    button.appendChild(copy);
-    button.appendChild(el("span", "module-launch-arrow", "→"));
-    button.addEventListener("click", () => showFunctionPage(item.id));
-    container.appendChild(button);
-  });
+
+  // Step 2: Render order pipeline and inventory risk distribution bars.
+  const c = payload.charts;
   renderDistribution(
     "overview-order-status",
-    Object.entries(sales.status_counts),
-    sales.summary.order_count,
+    Object.entries(c.order_status.counts),
+    c.order_status.total,
   );
   const riskOrder = ["critical", "high", "medium", "low"];
   renderDistribution(
     "overview-inventory-risk",
     riskOrder
-      .filter((risk) => Object.hasOwn(inventory.risk_counts, risk))
-      .map((risk) => [risk, inventory.risk_counts[risk], risk]),
-    inventory.summary.sku_count,
+      .filter((risk) => Object.hasOwn(c.inventory_risk.counts, risk))
+      .map((risk) => [risk, c.inventory_risk.counts[risk], risk]),
+    c.inventory_risk.total,
   );
+
+  // Step 3: Render financial position and process workload value bars.
+  const f = c.financial_position;
   renderValueBars("overview-financial-position", [
-    ["Cash", accounting.summary.cash],
-    ["Receivables", accounting.summary.accounts_receivable],
-    ["Payables", accounting.summary.accounts_payable, "attention"],
-    ["Working capital", accounting.summary.working_capital],
+    ["Cash", f.cash],
+    ["Receivables", f.accounts_receivable],
+    ["Payables", f.accounts_payable, "attention"],
+    ["Working capital", f.working_capital],
   ], formatSgd);
   renderValueBars(
     "overview-process-workload",
-    Object.entries(operations.process_counts).map(([label, value]) => [humanize(label), value]),
+    Object.entries(c.process_workload).map(([label, value]) => [humanize(label), value]),
     (value) => formatNumber(value),
   );
-}
-
-function renderSales(data) {
-  const s = data.summary;
-  renderModuleStats("sales-kpis", [
-    ["Orders", formatNumber(s.order_count)],
-    ["Current order value", formatSgd(s.current_order_value)],
-    ["Fulfilment rate", formatPercent(s.fulfilment_rate)],
-    ["Backlog orders", formatNumber(s.backlog_count), "attention"],
-    ["Backlog value", formatSgd(s.backlog_value), "attention"],
-  ]);
-  const statusRows = Object.entries(data.status_counts);
-  renderDistribution("sales-status", statusRows, s.order_count);
-  renderTable(
-    "sales-skus",
-    ["SKU", "Orders", "Order value"],
-    data.top_skus.map((row) => [row.sku, row.order_count, formatSgd(row.order_value)])
-  );
-  renderTable(
-    "sales-backlog",
-    ["Order", "SKU", "Amount", "Qty", "Current step", "Priority"],
-    data.backlog_orders.map((row) => [
-      row.order_number,
-      row.sku,
-      formatSgd(row.amount),
-      formatNumber(row.quantity),
-      humanize(row.current_step),
-      row.priority,
-    ])
-  );
-  document.getElementById("sales-note").textContent = data.measurement_note;
-}
-
-function renderInventory(data) {
-  const s = data.summary;
-  renderModuleStats("inventory-kpis", [
-    ["Active SKUs", formatNumber(s.sku_count)],
-    ["Warehouses", formatNumber(s.warehouse_count)],
-    ["On-hand units", formatNumber(s.on_hand_units)],
-    ["Value at standard cost", formatSgd(s.inventory_value_at_standard_cost)],
-    ["Reorder candidates", formatNumber(s.reorder_candidate_count), "attention"],
-    ["Critical", formatNumber(s.critical_candidate_count), "critical"],
-  ]);
-  const riskOrder = ["critical", "high", "medium", "low"];
-  const riskRows = riskOrder
-    .filter((risk) => Object.hasOwn(data.risk_counts, risk))
-    .map((risk) => [risk, data.risk_counts[risk], risk]);
-  renderDistribution("inventory-risks", riskRows, s.sku_count);
-  renderTable(
-    "inventory-candidates",
-    ["SKU", "Item", "Stock", "Reorder point", "Recommended", "Risk"],
-    data.reorder_candidates.map((row) => [
-      row.sku,
-      row.name,
-      formatNumber(row.current_stock),
-      formatNumber(row.reorder_point),
-      formatNumber(row.recommended_quantity),
-      humanize(row.risk_level),
-    ])
-  );
-  document.getElementById("inventory-note").textContent = data.measurement_note;
-}
-
-function inventoryToolData(envelope, expectedTool) {
-  if (!envelope || envelope.tool_name !== expectedTool) {
-    throw new Error("Unsupported inventory tool response contract");
-  }
-  if (envelope.status !== "ok") {
-    throw new Error(envelope.error_message || "Inventory tool execution failed");
-  }
-  return envelope.data;
-}
-
-function setInventoryStatus(id, message, tone = "") {
-  const status = document.getElementById(id);
-  status.textContent = message;
-  status.className = `inventory-inline-status ${tone}`.trim();
-}
-
-function renderInventoryCandidates(data) {
-  document.getElementById("inventory-candidate-source").textContent =
-    `Actual snapshot · ${String(data.snapshot_id).slice(0, 8)}`;
-  setInventoryStatus(
-    "inventory-candidate-status",
-    `${formatNumber(data.candidate_count)} matching candidates · ${formatNumber(data.total_recommended_quantity)} total recommended units`,
-    data.candidate_count ? "success" : "empty"
-  );
-  renderTable(
-    "inventory-candidates",
-    ["SKU", "Item", "Stock", "Reorder point", "Target stock", "Recommended", "Risk"],
-    (data.candidates || []).map((row) => [
-      row.sku,
-      row.name,
-      formatNumber(row.current_stock),
-      formatNumber(row.reorder_point),
-      formatNumber(row.target_stock),
-      formatNumber(row.recommended_quantity),
-      humanize(row.risk_level),
-    ])
-  );
-  if (!data.candidates?.length) {
-    document.getElementById("inventory-candidates").appendChild(
-      el("p", "inventory-empty-state", "No reorder candidate matched this filter.")
-    );
-  }
-}
-
-async function loadInventoryCandidates(event) {
-  event?.preventDefault?.();
-  const requestId = ++state.inventoryCandidateRequest;
-  const button = document.getElementById("inventory-refresh-candidates");
-  const riskLevel = document.getElementById("inventory-risk-level").value;
-  const topN = Number(document.getElementById("inventory-top-n").value);
-  button.disabled = true;
-  setInventoryStatus("inventory-candidate-status", "Loading candidates from the Actual State…", "loading");
-  try {
-    const envelope = await api(
-      `/api/v1/modules/inventory/reorder-candidates?risk_level=${encodeURIComponent(riskLevel)}&top_n=${encodeURIComponent(topN)}`
-    );
-    if (requestId !== state.inventoryCandidateRequest) return;
-    renderInventoryCandidates(inventoryToolData(envelope, "list_inventory_reorder_candidates"));
-  } catch (error) {
-    if (requestId !== state.inventoryCandidateRequest) return;
-    setInventoryStatus("inventory-candidate-status", `Could not load candidates: ${error.message}`, "error");
-  } finally {
-    if (requestId === state.inventoryCandidateRequest) button.disabled = false;
-  }
-}
-
-function renderInventoryRecommendation(recommendation) {
-  const container = document.getElementById("inventory-recommendation");
-  container.innerHTML = "";
-  const card = el("section", "inventory-recommendation-card");
-  const heading = el("div", "inventory-section-heading");
-  const copy = el("div");
-  copy.appendChild(el("p", "module-kicker", "RECOMMENDED FOR HUMAN REVIEW"));
-  copy.appendChild(el("h3", null, humanize(recommendation.recommended_strategy)));
-  heading.appendChild(copy);
-  heading.appendChild(el("span", "badge", humanize(recommendation.selection_method)));
-  card.appendChild(heading);
-  const metrics = el("div", "inventory-recommendation-metrics");
-  [
-    ["Replenishment qty", formatNumber(recommendation.replenishment_quantity)],
-    ["Backlog reduction", formatNumber(recommendation.backlog_reduction)],
-    ["Fulfilment improvement", formatPercent(recommendation.fulfilment_improvement)],
-    ["Gross profit improvement", formatSgd(recommendation.gross_profit_improvement)],
-    ["Cash improvement", formatSgd(recommendation.cash_improvement)],
-  ].forEach(([label, value]) => {
-    const metric = el("div", "inventory-recommendation-metric");
-    metric.appendChild(el("strong", null, value));
-    metric.appendChild(el("span", null, label));
-    metrics.appendChild(metric);
-  });
-  card.appendChild(metrics);
-  container.appendChild(card);
-}
-
-function appendMetricDetails(cell, run) {
-  const details = el("details", "inventory-run-details");
-  details.appendChild(el("summary", null, "More metrics and evidence"));
-  const m = run.metrics;
-  const lines = [
-    `Average waiting: ${formatNumber(m.average_waiting_hours, 2)} hours`,
-    `Revenue: ${formatSgd(m.revenue)}`,
-    `Cost of goods sold: ${formatSgd(m.cost_of_goods_sold)}`,
-    `Accounts receivable: ${formatSgd(m.accounts_receivable)}`,
-    `Accounts payable: ${formatSgd(m.accounts_payable)}`,
-    `Resource utilization: ${Object.entries(m.resource_utilization || {}).map(([key, value]) => `${humanize(key)} ${formatPercent(value)}`).join(", ") || "Not available"}`,
-    `Result hash: ${run.result_hash}`,
-  ];
-  details.appendChild(el("pre", "inventory-evidence-code", lines.join("\n")));
-  cell.appendChild(details);
-}
-
-function renderInventoryStrategyRuns(data) {
-  const container = document.getElementById("inventory-strategy-table");
-  container.innerHTML = "";
-  const table = el("table", "inventory-strategy-table");
-  const head = el("thead");
-  const headerRow = el("tr");
-  ["Strategy", "Events", "Replenishment qty", "Ending backlog", "Fulfilment", "Stockouts", "Ending inventory", "Inventory value", "Gross profit", "Ending cash", "Minimum cash", "Run ID"].forEach((label) => headerRow.appendChild(el("th", null, label)));
-  head.appendChild(headerRow);
-  table.appendChild(head);
-  const body = el("tbody");
-  (data.strategy_runs || []).forEach((run) => {
-    const row = el("tr", run.strategy === data.recommendation.recommended_strategy ? "recommended-row" : "");
-    const strategyCell = el("td");
-    strategyCell.appendChild(el("strong", null, humanize(run.strategy)));
-    if (run.strategy === data.recommendation.recommended_strategy) strategyCell.appendChild(el("span", "recommended-label", "Recommended"));
-    appendMetricDetails(strategyCell, run);
-    row.appendChild(strategyCell);
-    const m = run.metrics;
-    [
-      run.event_count,
-      formatNumber(run.replenishment_quantity),
-      formatNumber(m.ending_backlog),
-      formatPercent(m.fulfilment_rate),
-      formatNumber(m.stockout_count),
-      formatNumber(m.ending_inventory_quantity),
-      formatSgd(m.ending_inventory_value),
-      formatSgd(m.gross_profit),
-      formatSgd(m.ending_cash),
-      formatSgd(m.minimum_cash),
-      run.simulation_run_id,
-    ].forEach((value, index) => row.appendChild(el("td", index === 10 ? "mono run-id-cell" : "mono", String(value))));
-    body.appendChild(row);
-  });
-  table.appendChild(body);
-  container.appendChild(table);
-}
-
-function renderInventoryShortages(shortages) {
-  const rows = Object.entries(shortages || {});
-  const container = document.getElementById("inventory-shortages");
-  if (!rows.length) {
-    container.innerHTML = "";
-    container.appendChild(el("p", "inventory-empty-state", "No demand shortage was found for the current snapshot."));
-    return;
-  }
-  renderTable("inventory-shortages", ["SKU", "Shortage quantity"], rows.map(([sku, value]) => [sku, formatNumber(value)]));
-}
-
-function renderInventoryEvidence(data) {
-  const recommendation = data.recommendation;
-  const container = document.getElementById("inventory-evidence-content");
-  container.innerHTML = "";
-  const columns = el("div", "inventory-evidence-grid");
-  const assumptions = el("div");
-  assumptions.appendChild(el("h4", null, "Assumptions"));
-  const assumptionList = el("ul");
-  recommendation.assumptions.forEach((item) => assumptionList.appendChild(el("li", null, item)));
-  assumptions.appendChild(assumptionList);
-  const limitations = el("div");
-  limitations.appendChild(el("h4", null, "Limitations"));
-  const limitationList = el("ul");
-  recommendation.limitations.forEach((item) => limitationList.appendChild(el("li", null, item)));
-  limitations.appendChild(limitationList);
-  columns.appendChild(assumptions);
-  columns.appendChild(limitations);
-  container.appendChild(columns);
-  const evidenceLines = [
-    `Snapshot ID: ${data.snapshot_id}`,
-    `Snapshot hash: ${data.snapshot_hash}`,
-    `Baseline run ID: ${recommendation.baseline_run_id}`,
-    `Recommended run ID: ${recommendation.recommended_run_id}`,
-    ...(data.strategy_runs || []).map((run) => `${humanize(run.strategy)}: run ${run.simulation_run_id} · hash ${run.result_hash}`),
-  ];
-  container.appendChild(el("pre", "inventory-evidence-code", evidenceLines.join("\n")));
-}
-
-function renderInventoryStrategyResult(data) {
-  renderInventoryRecommendation(data.recommendation);
-  renderInventoryStrategyRuns(data);
-  renderInventoryShortages(data.demand_shortages);
-  document.getElementById("inventory-decision-boundary").textContent = data.recommendation.actual_state_unchanged
-    ? "Simulation only — actual inventory was not changed. No purchase order was created. A human must review any action."
-    : "Actual-state protection could not be confirmed. Do not act on this result.";
-  renderInventoryEvidence(data);
-  document.getElementById("inventory-strategy-results").hidden = false;
-  state.inventoryStrategyHasResult = true;
-}
-
-function markInventoryStrategyStale() {
-  if (!state.inventoryStrategyHasResult || state.inventoryStrategyBusy) return;
-  setInventoryStatus("inventory-strategy-status", "Parameters changed — the displayed result is stale. Run the comparison again.", "stale");
-}
-
-async function runInventoryStrategyComparison(event) {
-  event.preventDefault();
-  if (state.inventoryStrategyBusy) return;
-  state.inventoryStrategyBusy = true;
-  const requestId = ++state.inventoryStrategyRequest;
-  const button = document.getElementById("inventory-compare-strategies");
-  button.disabled = true;
-  button.textContent = "Comparing…";
-  setInventoryStatus("inventory-strategy-status", "Running four isolated simulation strategies…", "loading");
-  try {
-    const envelope = await api("/api/v1/modules/inventory/strategy-comparison", {
-      method: "POST",
-      body: JSON.stringify({
-        horizon_days: Number(document.getElementById("inventory-horizon-days").value),
-        effective_day: document.getElementById("inventory-effective-day").value,
-        random_seed: Number(document.getElementById("inventory-random-seed").value),
-      }),
-    });
-    if (requestId !== state.inventoryStrategyRequest) return;
-    const data = inventoryToolData(envelope, "compare_inventory_replenishment_strategies");
-    renderInventoryStrategyResult(data);
-    setInventoryStatus("inventory-strategy-status", "Comparison completed. Review the recommendation and evidence below.", "success");
-  } catch (error) {
-    if (requestId !== state.inventoryStrategyRequest) return;
-    setInventoryStatus("inventory-strategy-status", `Comparison failed: ${error.message}`, "error");
-  } finally {
-    if (requestId === state.inventoryStrategyRequest) {
-      state.inventoryStrategyBusy = false;
-      button.disabled = false;
-      button.textContent = "Compare strategies";
-    }
-  }
-}
-
-function renderAccounting(data) {
-  const s = data.summary;
-  renderModuleStats("accounting-kpis", [
-    ["Cash", formatSgd(s.cash)],
-    ["Accounts receivable", formatSgd(s.accounts_receivable)],
-    ["Accounts payable", formatSgd(s.accounts_payable)],
-    ["Gross profit", formatSgd(s.gross_profit)],
-    ["Gross margin", formatPercent(s.gross_margin)],
-    ["Working capital", formatSgd(s.working_capital)],
-  ]);
-  renderTable(
-    "accounting-balances",
-    ["Account", "Amount", "Currency", "Origin"],
-    data.balances.map((row) => [
-      humanize(row.account_code),
-      formatSgd(row.amount),
-      row.currency,
-      humanize(row.data_origin),
-    ])
-  );
-  document.getElementById("accounting-note").textContent = data.measurement_note;
 }
 
 function renderOperations(data) {
@@ -958,37 +1638,438 @@ function renderOperations(data) {
   document.getElementById("operations-note").textContent = data.measurement_note;
 }
 
-async function loadBusinessModules() {
-  const [overview, sales, inventory, accounting, operations] = await Promise.all([
-    api("/api/v1/modules/overview"),
-    api("/api/v1/modules/sales"),
-    api("/api/v1/modules/inventory"),
-    api("/api/v1/modules/accounting"),
-    api("/api/v1/modules/operations"),
-  ]);
-  const overviewData = moduleData(overview);
-  const salesData = moduleData(sales);
-  const inventoryData = moduleData(inventory);
-  const accountingData = moduleData(accounting);
-  const operationsData = moduleData(operations);
-  renderOverview(overviewData, salesData, inventoryData, accountingData, operationsData);
-  renderSales(salesData);
-  renderInventory(inventoryData);
-  renderAccounting(accountingData);
-  renderOperations(operationsData);
-  await loadInventoryCandidates();
+/**
+ * Load consolidated BI summary and Operations snapshot metrics in one HTTP call.
+ */
+async function loadOverview() {
+  const payload = await api("/api/overview");
+  renderOverview(payload);
+  renderOperations(payload.operations);
 }
 
 // ---- Assistant chat (Task 10) -----------------------------------------------
 
+function appendTextNode(parent, text) {
+  if (!text) return;
+  if (typeof document.createTextNode === "function") {
+    parent.appendChild(document.createTextNode(text));
+  } else {
+    parent.appendChild(el("span", null, text));
+  }
+}
+
+/**
+ * Render inline Markdown (**bold**, *italic*, `code`, [label](https://...)) using safe DOM nodes.
+ */
+function renderInlineMarkdown(parent, text) {
+  const tokenPattern = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\([^)\s]+\)|\*[^*\n]+\*)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenPattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      appendTextNode(parent, text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith("**") && token.endsWith("**")) {
+      parent.appendChild(el("strong", null, token.slice(2, -2)));
+    } else if (token.startsWith("`") && token.endsWith("`")) {
+      parent.appendChild(el("code", "md-inline-code", token.slice(1, -1)));
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      parent.appendChild(el("em", null, token.slice(1, -1)));
+    } else if (token.startsWith("[")) {
+      const splitIdx = token.indexOf("](");
+      const label = token.slice(1, splitIdx);
+      const rawUrl = token.slice(splitIdx + 2, -1);
+      let parsedUrl = null;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        parsedUrl = null;
+      }
+      if (parsedUrl && ["http:", "https:"].includes(parsedUrl.protocol)) {
+        const anchor = el("a", "md-link", label);
+        anchor.href = parsedUrl.href;
+        anchor.target = "_blank";
+        anchor.rel = "noopener noreferrer";
+        parent.appendChild(anchor);
+      } else {
+        appendTextNode(parent, token);
+      }
+    }
+    lastIndex = tokenPattern.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    appendTextNode(parent, text.slice(lastIndex));
+  }
+}
+
+/**
+ * Safely convert Markdown text to semantic DOM elements (headings, tables, lists, code, quotes).
+ * Uses textContent/createElement only — never innerHTML — so model output cannot inject HTML/XSS.
+ */
+function renderMarkdownInto(container, markdownText) {
+  const normalized = String(markdownText || "").replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  let i = 0;
+
+  const isTableSeparator = (line) => /^\s*\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(line);
+  const splitCells = (line) =>
+    line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // Step 1: Fenced code block (``` ... ```).
+    if (line.trim().startsWith("```")) {
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const pre = el("pre", "md-code-block");
+      pre.appendChild(el("code", null, codeLines.join("\n")));
+      container.appendChild(pre);
+      continue;
+    }
+
+    // Step 2: ATX headings (# .. ####).
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const heading = el(`h${Math.min(4, Math.max(1, level))}`, "md-heading");
+      renderInlineMarkdown(heading, headingMatch[2].trim());
+      container.appendChild(heading);
+      i += 1;
+      continue;
+    }
+
+    // Step 3: Markdown pipe table (header + --- separator + body rows).
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const table = el("table", "md-table");
+      const thead = el("thead");
+      const headerRow = el("tr");
+      splitCells(line).forEach((cell) => {
+        const th = el("th");
+        renderInlineMarkdown(th, cell);
+        headerRow.appendChild(th);
+      });
+      thead.appendChild(headerRow);
+      table.appendChild(thead);
+      i += 2;
+      const tbody = el("tbody");
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        const tr = el("tr");
+        splitCells(lines[i]).forEach((cell) => {
+          const td = el("td");
+          renderInlineMarkdown(td, cell);
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+        i += 1;
+      }
+      table.appendChild(tbody);
+      container.appendChild(table);
+      continue;
+    }
+
+    // Step 4: Blockquote (> ...).
+    if (/^\s*>\s?/.test(line)) {
+      const quote = el("blockquote", "md-quote");
+      const parts = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        parts.push(lines[i].replace(/^\s*>\s?/, ""));
+        i += 1;
+      }
+      renderInlineMarkdown(quote, parts.join(" "));
+      container.appendChild(quote);
+      continue;
+    }
+
+    // Step 5: Unordered (- / *) or ordered (1.) lists.
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = el("ul", "md-list");
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const li = el("li");
+        renderInlineMarkdown(li, lines[i].replace(/^\s*[-*]\s+/, ""));
+        ul.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ul);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = el("ol", "md-list");
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = el("li");
+        renderInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+        ol.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ol);
+      continue;
+    }
+
+    // Step 6: Horizontal rule.
+    if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+      container.appendChild(el("hr", "md-hr"));
+      i += 1;
+      continue;
+    }
+
+    // Step 7: Regular paragraph collecting contiguous non-block lines.
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !lines[i].trim().startsWith("```") &&
+      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+    ) {
+      paraLines.push(lines[i].trim());
+      i += 1;
+    }
+    const p = el("p", "md-paragraph");
+    renderInlineMarkdown(p, paraLines.join(" "));
+    container.appendChild(p);
+  }
+}
+
 function appendChat(role, text) {
   document.getElementById("assistant-welcome").hidden = true;
   const log = document.getElementById("chat-log");
-  const msg = el("div", `chat-message ${role}`, text);
+  const msg = el("div", `chat-message ${role}`);
+  msg.dataset.rawText = text;
+  if (role === "assistant") {
+    renderMarkdownInto(msg, text);
+  } else {
+    msg.textContent = text;
+  }
   msg.setAttribute?.("aria-label", role === "user" ? "You" : "Business Coordinator");
   log.appendChild(msg);
   document.querySelector(".assistant-conversation")?.scrollTo?.({ top: log.scrollHeight, behavior: "smooth" });
   return msg;
+}
+
+/**
+ * Jump directly from an AI Evidence link into the Data & BI Table Explorer pre-filtered to source rows.
+ */
+function navigateToDataTable(tableId, searchQuery = "") {
+  showFunctionPage("overview");
+  setBiView("tables");
+  state.tableSearch = searchQuery || "";
+  const searchInput = document.getElementById("data-table-search");
+  if (searchInput) searchInput.value = state.tableSearch;
+  if (tableId && state.dataTables.some((t) => t.id === tableId)) {
+    selectDataTable(tableId);
+  } else {
+    renderActiveDataTable();
+  }
+  document.getElementById("data-explorer-panel")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+}
+
+/**
+ * Jump from an AI Evidence link into the Process Operation Model and highlight the relevant object/node.
+ */
+function navigateToProcessObject(objectNumber = "", nodeId = "") {
+  showFunctionPage("operations");
+  const model = state.operationModel;
+  if (objectNumber && model?.objects?.some((o) => o.object_number === objectNumber)) {
+    selectTracedObject(objectNumber);
+  } else if (nodeId && model?.lanes) {
+    for (const lane of model.lanes) {
+      const q = (lane.queues || []).find((item) => item.node_id === nodeId);
+      if (q) {
+        selectProcessNode(lane, q);
+        break;
+      }
+    }
+  }
+  document.getElementById("processes-panel")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+}
+
+function summarizeEvidenceItem(item) {
+  const facts = [];
+  if (item.status === "error") {
+    facts.push(item.error_message || item.error_code || "Tool execution error");
+    return facts;
+  }
+  const d = item.data || {};
+  if (d.sales_order_count !== undefined) {
+    facts.push(`Orders: ${d.sales_order_count} total, ${d.backlog_count ?? 0} in backlog`);
+  }
+  if (Array.isArray(d.candidates)) {
+    facts.push(`Reorder candidates: ${d.candidate_count ?? d.candidates.length} SKUs`);
+  }
+  if (d.result?.complaintId) {
+    facts.push(`Case: ${d.result.complaintId}`);
+  }
+  if (d.crm_case?.orderId) {
+    facts.push(`Order ${d.crm_case.orderId} · SKU ${d.crm_case.inventory?.sku || "—"}`);
+  }
+  if (d.simulation_comparison?.metrics) {
+    const m = d.simulation_comparison.metrics;
+    if (m.ending_backlog) {
+      facts.push(`Backlog: ${m.ending_backlog.baseline} -> ${m.ending_backlog.alternative} (simulated)`);
+    }
+  }
+  if (d.recommendation?.recommended_strategy) {
+    facts.push(`Recommended strategy: ${humanize(d.recommendation.recommended_strategy)}`);
+  }
+  if (Array.isArray(d.sources) && d.sources.length) {
+    facts.push(`Public web sources: ${d.sources.length}`);
+  }
+  if (d.records && Array.isArray(d.records)) {
+    facts.push(`Matched records: ${d.records.length}`);
+  }
+  return facts;
+}
+
+function evidenceTargetRefs(item) {
+  const refs = [];
+  const d = item.data || {};
+  const tool = item.tool_name || "";
+
+  // Map tool family and payload identifiers to exact Data & BI table / Process Model deep links.
+  if (
+    tool.includes("sales")
+    || tool === "get_actual_state_summary"
+    || tool === "list_exceptions"
+    || tool === "analyze_order_spikes"
+  ) {
+    refs.push({ label: "View Sales Orders →", kind: "table", tableId: "sales_orders", query: "" });
+  }
+  if (tool.includes("inventory") || tool === "get_inventory_availability") {
+    refs.push({
+      label: "View Inventory →",
+      kind: "table",
+      tableId: "inventory",
+      query: d.sku || d.crm_case?.inventory?.sku || "",
+    });
+  }
+  if (tool.includes("crm") || tool.includes("customer") || tool.includes("complaint") || tool === "recommend_resolution") {
+    const orderNum = d.crm_case?.orderId || d.result?.orderId || "";
+    refs.push({ label: "View Sales Orders →", kind: "table", tableId: "sales_orders", query: orderNum });
+    if (orderNum) {
+      refs.push({ label: `Trace ${orderNum} →`, kind: "process", objectNumber: orderNum, nodeId: "" });
+    }
+  }
+  if (tool === "trace_business_object" && d.order_number) {
+    refs.push({ label: `Table: ${d.order_number} →`, kind: "table", tableId: "sales_orders", query: d.order_number });
+    refs.push({ label: `Trace ${d.order_number} →`, kind: "process", objectNumber: d.order_number, nodeId: d.current_node_id || "" });
+  }
+  if (tool === "trace_process_bottleneck") {
+    refs.push({ label: "Open Process Model →", kind: "process", objectNumber: "", nodeId: "" });
+    refs.push({ label: "View Resources →", kind: "table", tableId: "resources", query: "" });
+  }
+  if (tool === "query_snapshot_records" && d.dataset) {
+    const dsMap = { orders: "sales_orders", purchase_orders: "purchase_orders", inventory: "inventory", items: "items", customers: "customers", suppliers: "suppliers", resources: "resources", balances: "opening_balances" };
+    if (dsMap[d.dataset]) {
+      refs.push({ label: `View ${humanize(dsMap[d.dataset])} →`, kind: "table", tableId: dsMap[d.dataset], query: "" });
+    }
+  }
+  const seen = new Set();
+  return refs.filter((r) => {
+    const k = `${r.kind}:${r.tableId || ""}:${r.objectNumber || ""}:${r.query || ""}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+/**
+ * Render readable Evidence Cards with clickable data/process references and collapsible raw audit JSON.
+ */
+function renderEvidencePanel(reply) {
+  const trace = el("details", "chat-evidence");
+  const snapShort = reply.snapshot_id ? ` · Snapshot ${String(reply.snapshot_id).slice(0, 8)}` : "";
+  trace.appendChild(el("summary", null, `Evidence · ${reply.evidence.length} references${snapShort}`));
+
+  // Step 1: Build readable Evidence Cards for each tool call and expose source data links.
+  const cards = el("div", "evidence-cards");
+  for (const item of reply.evidence) {
+    const card = el("div", "evidence-card");
+    const head = el("div", "evidence-card-head");
+    head.appendChild(el("strong", null, humanize(item.tool_name || "tool")));
+    const scopeLabel = item.status === "error"
+      ? "Error"
+      : item.state_type === "simulated"
+        ? "Simulated"
+        : "Actual State";
+    const toneClass = item.status === "error"
+      ? "tone-bad"
+      : item.state_type === "simulated"
+        ? "tone-warn"
+        : "tone-good";
+    head.appendChild(el("span", `status-pill ${toneClass}`, scopeLabel));
+    if (item.tool_call_id) {
+      head.appendChild(el("span", "mono muted evidence-ref-id", `ref:${String(item.tool_call_id).slice(0, 8)}`));
+    }
+    card.appendChild(head);
+
+    const facts = summarizeEvidenceItem(item);
+    if (facts.length) {
+      const factList = el("ul", "evidence-facts");
+      facts.forEach((line) => factList.appendChild(el("li", null, line)));
+      card.appendChild(factList);
+    }
+
+    // Step 2: External web search sources (preserving safe HTTPS-only anchor verification).
+    if (item.tool_name === "search_public_events") {
+      for (const source of item.data?.sources || []) {
+        let url;
+        try { url = new URL(source.url); } catch { continue; }
+        if (!["http:", "https:"].includes(url.protocol)) continue;
+        const link = el("a", null, source.title || source.url);
+        link.href = url.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        const row = el("p", "evidence-web-source");
+        row.appendChild(link);
+        card.appendChild(row);
+      }
+    }
+
+    // Step 3: Internal deep-link chips pointing to Data Tables, Process Tracer, or full JSON audit.
+    const linkRow = el("div", "evidence-links");
+    evidenceTargetRefs(item).forEach((ref) => {
+      const btn = el("button", "evidence-link-btn", ref.label);
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        if (ref.kind === "table") navigateToDataTable(ref.tableId, ref.query);
+        else navigateToProcessObject(ref.objectNumber, ref.nodeId);
+      });
+      linkRow.appendChild(btn);
+    });
+    if (reply.agent_run_id) {
+      const apiLink = el("a", "evidence-link-btn evidence-api-link", "Run JSON ↗");
+      apiLink.href = `/api/assistant/runs/${encodeURIComponent(reply.agent_run_id)}`;
+      apiLink.target = "_blank";
+      apiLink.rel = "noopener noreferrer";
+      linkRow.appendChild(apiLink);
+    }
+    if (linkRow.children.length) card.appendChild(linkRow);
+    cards.appendChild(card);
+  }
+  trace.appendChild(cards);
+
+  // Step 4: Tuck full raw JSON inside a secondary developer disclosure so cards stay clean.
+  const rawDetails = el("details", "raw-evidence-json");
+  rawDetails.appendChild(el("summary", null, "Raw audit JSON (developer view)"));
+  rawDetails.appendChild(el("pre", null, JSON.stringify({
+    agent_run_id: reply.agent_run_id,
+    tool_calls: reply.evidence,
+  }, null, 2)));
+  trace.appendChild(rawDetails);
+  return trace;
 }
 
 function fillAssistantPrompt(prompt) {
@@ -1027,45 +2108,8 @@ async function sendChat(event) {
     const responseMessage = appendChat("assistant", reply.reply);
     responseMessage.dataset.status = reply.status;
     state.conversationId = reply.conversation_id;
-    const trace = el("details", "chat-evidence");
-    trace.appendChild(el("summary", null, `Evidence · ${reply.evidence.length} tool calls`));
-    for (const item of reply.evidence) {
-      if (item.tool_name !== "search_public_events") continue;
-      if (item.status === "error") {
-        trace.appendChild(el("p", "muted", `Web search: ${item.error_message}`));
-        continue;
-      }
-      for (const source of item.data?.sources || []) {
-        let url;
-        try { url = new URL(source.url); } catch { continue; }
-        if (!["http:", "https:"].includes(url.protocol)) continue;
-        const link = el("a", null, source.title || source.url);
-        link.href = url.href;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        const row = el("p");
-        row.appendChild(link);
-        trace.appendChild(row);
-      }
-    }
-    trace.appendChild(el("pre", null, JSON.stringify({
-      agent_run_id: reply.agent_run_id,
-      tool_calls: reply.evidence,
-    }, null, 2)));
+    const trace = renderEvidencePanel(reply);
     document.getElementById("chat-log").appendChild(trace);
-    if (reply.status === "completed") {
-      reply.evidence.filter((item) =>
-        item.status === "ok" && item.tool_name === "recommend_resolution"
-      ).forEach((item) => {
-        const complaintId = item.data.result.complaintId;
-        const review = el("button", null, `Review CRM recommendation · ${complaintId}`);
-        review.type = "button";
-        review.addEventListener("click", () =>
-          runAction("Loading CRM evidence…", () => openCrmRecommendation(reply, item))
-        );
-        trace.appendChild(review);
-      });
-    }
   } catch (error) {
     appendChat("assistant", `Request failed: ${error.message}`);
     throw error;
@@ -1076,280 +2120,60 @@ async function sendChat(event) {
   }
 }
 
-// ---- CRM service recovery ---------------------------------------------------
-
-function crmData(envelope) {
-  if (!envelope || envelope.schema_version !== "crm-api-v1") {
-    throw new Error("Unsupported CRM response contract");
-  }
-  return envelope.data;
-}
-
-function renderCrmSummary(summary) {
-  const container = document.getElementById("crm-summary");
-  container.innerHTML = "";
-  const entries = [
-    ["Customers", summary.customerCount],
-    ["Order-service cases", summary.serviceCaseCount],
-    ["High pending-order exception share", summary.highRiskCustomers],
-    ["Orders past due", summary.overdueOrders],
-    ["First-response records", summary.unrespondedComplaints],
-    ["A-tier value", summary.aTierCustomers],
-  ];
-  for (const [label, value] of entries) {
-    const card = el("div", "crm-stat");
-    card.appendChild(el("strong", null, value == null ? "Unavailable" : String(value)));
-    card.appendChild(el("span", null, label));
-    container.appendChild(card);
-  }
-}
-
-function renderCrmComplaints(rows) {
-  const container = document.getElementById("crm-complaints");
-  container.innerHTML = "";
-  const table = el("table");
-  const head = el("tr");
-  ["Case", "Customer", "Priority", "Order due date", "Owner"].forEach((label) =>
-    head.appendChild(el("th", null, label))
-  );
-  table.appendChild(head);
-  rows.forEach((item) => {
-    const tr = el("tr", "crm-case-row");
-    const linkCell = el("td");
-    const button = el("button", "text-button", item.id);
-    button.type = "button";
-    button.addEventListener("click", () =>
-      runAction(`Investigating ${item.id}…`, () => selectCrmComplaint(item.id))
-    );
-    linkCell.appendChild(button);
-    tr.appendChild(linkCell);
-    tr.appendChild(el("td", null, item.customerId));
-    tr.appendChild(el("td", `priority-${item.priorityLevel.toLowerCase()}`, `${item.priorityLevel} · ${item.priorityScore}`));
-    tr.appendChild(el("td", null, item.overdueHours > 0 ? `${item.overdueHours.toFixed(1)}h past due` : "Not overdue"));
-    tr.appendChild(el("td", null, item.ownerRole));
-    table.appendChild(tr);
-  });
-  container.appendChild(table);
-}
-
-function renderCrmDetail(item) {
-  const detail = document.getElementById("crm-detail");
-  detail.innerHTML = "";
-  detail.classList.remove("muted");
-  const investigation = item.investigation;
-  const customer = item.customer;
-  detail.appendChild(el("h4", null, `${item.id} · ${item.issue}`));
-  detail.appendChild(el("p", null,
-    `${customer.name} · value ${customer.valueTier}/${customer.valueScore} · pending-order exception share ${customer.riskScore}%`));
-  const scores = customer.scoreDetails;
-  if (scores) {
-    detail.appendChild(el("p", null,
-      `RFM (${scores.windowDays} days): R ${scores.components.recency ?? "N/A"}, F ${scores.components.frequency ?? "N/A"}, M ${scores.components.monetary ?? "N/A"}. Equal weights; ${scores.eligibleOrderCount} eligible orders; cohort ${scores.cohortSize}.`));
-    detail.appendChild(el("p", "muted",
-      `${scores.policyVersion}: ordered value, not paid spend. ${scores.coverage}. ${scores.calibration}.`));
-    if (scores.smallSample || scores.riskSmallSample) {
-      detail.appendChild(el("p", "muted", "Small sample: interpret scores cautiously; this is not a churn probability."));
-    }
-  }
-  detail.appendChild(el("p", null, `Next action: ${item.nextAction}`));
-  const evidence = el("ul", "crm-evidence");
-  item.reasons.forEach((reason) => evidence.appendChild(el("li", null, reason)));
-  detail.appendChild(evidence);
-  const recommendation = investigation.recommendation;
-  detail.appendChild(el("p", "crm-recommendation",
-    `Recommended review: ${recommendation.label} · ${recommendation.currency || "SGD"} ${recommendation.estimatedCost ?? "unavailable"} · ETA ${recommendation.resolutionDays ?? "unknown"}. ${investigation.rationale}`));
-  detail.appendChild(el("p", "muted", investigation.boundary));
-  const simulate = el("button", null, "Test CRM capacity intervention with Agent");
-  simulate.type = "button";
-  simulate.addEventListener("click", () => {
-    showFunctionPage("assistant");
-    document.getElementById("chat-input").value =
-      `Investigate ${item.id}. First use CRM actual evidence, then call ` +
-      `analyze_crm_service_capacity with 2 additional workers, a 7-day horizon and seed 42. ` +
-      `Separate facts from the unproven cause hypothesis, report the baseline-versus-scenario ` +
-      `metrics, and draft a CRM service-recovery action plan for human review.`;
-  });
-  detail.appendChild(simulate);
-
-  const select = document.getElementById("crm-resolution");
-  select.innerHTML = "";
-  investigation.options.forEach((option) => {
-    const node = document.createElement("option");
-    node.value = option.id;
-    node.textContent = `${option.recommended ? "Recommended · " : ""}${option.label} · ${option.currency || "SGD"} ${option.estimatedCost ?? "unavailable"} · ${option.feasible ? "feasible for review" : "not currently feasible"}`;
-    node.selected = option.recommended;
-    node.disabled = !option.feasible;
-    select.appendChild(node);
-  });
-  document.getElementById("crm-reply").value = item.replyDraft;
-  document.getElementById("crm-internal").value = item.internalDraft;
-  document.getElementById("crm-proposal-form").hidden = false;
-}
-
-async function selectCrmComplaint(complaintId) {
-  const envelope = await api(`/api/v1/crm/complaints/${encodeURIComponent(complaintId)}`);
-  state.crmComplaintId = complaintId;
-  state.crmComplaint = crmData(envelope);
-  state.crmSource = null;
-  renderCrmDetail(state.crmComplaint);
-}
-
-async function openCrmRecommendation(run, evidence) {
-  showFunctionPage("crm");
-  await selectCrmComplaint(evidence.data.result.complaintId);
-  state.crmSource = {
-    sourceAgentRunId: run.agent_run_id,
-    sourceToolCallId: evidence.tool_call_id,
-  };
-  document.getElementById("crm-detail").appendChild(
-    el("p", "muted", `Source AgentRun ${run.agent_run_id} · Evidence ${evidence.tool_call_id}`)
-  );
-}
-
-function renderCrmProposals(rows) {
-  const container = document.getElementById("crm-proposals");
-  container.innerHTML = "";
-  if (!rows.length) {
-    container.appendChild(el("p", "muted", "No proposals have been submitted."));
-    return;
-  }
-  const table = el("table");
-  const head = el("tr");
-  ["Case", "Resolution", "Cost", "Status", "Review"].forEach((label) =>
-    head.appendChild(el("th", null, label))
-  );
-  table.appendChild(head);
-  rows.forEach((item) => {
-    const tr = el("tr");
-    tr.appendChild(el("td", null, item.complaintId));
-    tr.appendChild(el("td", null, item.resolutionLabel));
-    tr.appendChild(el("td", "mono", `${item.currency} ${item.estimatedCost}`));
-    tr.appendChild(el("td", null, item.status));
-    const actions = el("td", "review-actions");
-    if (item.status === "Pending Review") {
-      ["Approved", "Rejected"].forEach((decision) => {
-        const button = el("button", decision === "Approved" ? "approve" : "reject", decision);
-        button.type = "button";
-        button.addEventListener("click", () =>
-          runAction(`${decision} ${item.id}…`, () => decideCrmProposal(item.id, decision))
-        );
-        actions.appendChild(button);
-      });
+async function refreshAssistantStatus(verify = false) {
+  const badge = document.getElementById("assistant-badge");
+  const pill = document.querySelector(".assistant-status");
+  if (verify && badge) badge.textContent = "Testing connection…";
+  try {
+    const runtime = await api(`/api/assistant/status${verify ? "?verify=true" : ""}`);
+    const health = runtime.health || {};
+    const status = health.status || (runtime.enabled ? "unverified" : "disabled");
+    if (pill?.dataset) pill.dataset.health = status;
+    if (status === "connected") {
+      const lat = typeof health.latency_ms === "number" ? ` (${health.latency_ms}ms)` : "";
+      const fb = runtime.fallback_model ? ` · fb: ${runtime.fallback_model}` : "";
+      badge.textContent = `${runtime.model || "OpenAI"} · connected${lat}${fb}`;
+    } else if (status === "degraded_fallback") {
+      badge.textContent = `fallback: ${health.fallback_model || runtime.fallback_model}`;
+    } else if (status === "error") {
+      badge.textContent = `${runtime.model || "LLM"} · error`;
+    } else if (status === "unverified") {
+      badge.textContent = `${runtime.model || "OpenAI"} · unverified`;
     } else {
-      actions.appendChild(el("span", "muted", item.reviewer || "Reviewed"));
+      badge.textContent = "not configured";
     }
-    const audit = el("details");
-    audit.appendChild(el("summary", null, "Evidence / review audit"));
-    audit.appendChild(el("pre", null, JSON.stringify({
-      datasetReference: item.datasetReference,
-      sourceAgentRunId: item.sourceAgentRunId,
-      sourceToolCallId: item.sourceToolCallId,
-      audit: item.audit,
-      effect: item.effect,
-    }, null, 2)));
-    actions.appendChild(audit);
-    tr.appendChild(actions);
-    table.appendChild(tr);
-  });
-  container.appendChild(table);
+    if (pill && health.error) pill.title = health.error;
+    else if (pill) pill.title = `Model: ${runtime.model || "none"} · Status: ${status}`;
+    return runtime;
+  } catch {
+    if (pill?.dataset) pill.dataset.health = "error";
+    badge.textContent = "unavailable";
+    return null;
+  }
 }
 
-async function loadCrmProposals() {
-  const envelope = await api("/api/v1/crm/proposals");
-  renderCrmProposals(crmData(envelope));
-}
-
-async function submitCrmProposal(event) {
-  event.preventDefault();
-  if (!state.crmComplaintId) return;
-  await api("/api/v1/crm/proposals", {
-    method: "POST",
-    body: JSON.stringify({
-      complaintId: state.crmComplaintId,
-      resolutionId: document.getElementById("crm-resolution").value,
-      replyDraft: document.getElementById("crm-reply").value,
-      internalDraft: document.getElementById("crm-internal").value,
-      ...(state.crmSource || {}),
-    }),
-  });
-  await loadCrmProposals();
-}
-
-async function decideCrmProposal(proposalId, decision) {
-  const reviewer = document.getElementById("crm-reviewer").value.trim();
-  if (!reviewer) throw new Error("Enter a reviewer name before deciding");
-  await api(`/api/v1/crm/proposals/${proposalId}/decision`, {
-    method: "POST",
-    body: JSON.stringify({
-      decision,
-      reviewer,
-      note: document.getElementById("crm-review-note").value.trim(),
-    }),
-  });
-  await loadCrmProposals();
-}
-
-async function loadCrm() {
-  const [summaryEnvelope, complaintsEnvelope, proposalsEnvelope, provenanceEnvelope] =
-    await Promise.all([
-      api("/api/v1/crm/summary"),
-      api("/api/v1/crm/complaints?limit=24"),
-      api("/api/v1/crm/proposals"),
-      api("/api/v1/crm/provenance"),
-    ]);
-  renderCrmSummary(crmData(summaryEnvelope));
-  renderCrmComplaints(crmData(complaintsEnvelope));
-  renderCrmProposals(crmData(proposalsEnvelope));
-  document.getElementById("crm-provenance").textContent =
-    JSON.stringify(crmData(provenanceEnvelope), null, 2);
-}
-
-// ---- Business module navigation ---------------------------------------------
+// ---- Page navigation --------------------------------------------------------
 
 const FUNCTION_PAGES = {
   overview: {
-    eyebrow: "BUSINESS PERFORMANCE",
-    title: "Executive Overview",
-    description: "Key signals across the business.",
-  },
-  sales: {
-    eyebrow: "ORDER TO CASH",
-    title: "Sales",
-    description: "Orders, fulfilment and backlog.",
-  },
-  inventory: {
-    eyebrow: "STOCK CONTROL",
-    title: "Inventory",
-    description: "Stock risk and replenishment scenarios.",
-  },
-  accounting: {
-    eyebrow: "FINANCIAL ANCHOR",
-    title: "Accounting",
-    description: "Balances, margin and working capital.",
+    eyebrow: "POWER BI DATA WORKSPACE",
+    title: "Data & BI Overview",
+    description: "Inspect uploaded tables, manage rows/schemas, and view business signals.",
   },
   operations: {
-    eyebrow: "PROCESS STATE AND SIMULATION",
-    title: "Operations",
-    description: "Workload and what-if simulation.",
-  },
-  crm: {
-    eyebrow: "CUSTOMER OPERATIONS",
-    title: "Customer Relationships",
-    description: "Customer value, service risk and recovery review.",
+    eyebrow: "YAML OPERATION MODEL & SIMULATION",
+    title: "Process Operation Model",
+    description: "Interactive Order-to-Cash & Procure-to-Pay model, live queues, and isolated simulation.",
   },
   assistant: {
     eyebrow: "GROUNDED ANALYSIS",
     title: "AI Insights",
-    description: "Ask the shared Runtime to investigate evidence across the business.",
+    description: "Ask the Agent to drill into snapshots, run simulations, and propose recommendations.",
   },
 };
 
 const OUTER_PAGE = {
   overview: "overview",
-  sales: "overview",
-  inventory: "overview",
-  accounting: "overview",
-  crm: "overview",
   operations: "operations",
   assistant: "assistant",
 };
@@ -1377,113 +2201,6 @@ function showFunctionPage(pageId, updateHash = true) {
     window.history.replaceState(null, "", `#${resolvedId}`);
   }
   document.querySelector(".app-main")?.scrollTo?.({ top: 0, behavior: "smooth" });
-}
-
-// ---- Data upload ------------------------------------------------------------
-
-function setUploadStatus(message, tone = "") {
-  const status = document.getElementById("data-upload-status");
-  status.textContent = message;
-  status.dataset.tone = tone;
-}
-
-function uploadPayload() {
-  const file = document.getElementById("data-upload-file").files?.[0];
-  if (!file || state.uploadCsvText === null) throw new Error("Choose and inspect a CSV first");
-  return {
-    filename: file.name,
-    csv_text: state.uploadCsvText,
-    source_type: document.getElementById("data-upload-type").value || null,
-    data_origin: document.getElementById("data-upload-origin").value,
-    mapping_version: "browser-upload-v1",
-  };
-}
-
-function renderUploadInspection(inspection) {
-  const preview = document.getElementById("data-upload-preview");
-  preview.hidden = false;
-  preview.innerHTML = "";
-  const summary = el("div", "upload-summary");
-  summary.appendChild(el("strong", null, `${inspection.row_count} rows`));
-  summary.appendChild(el("span", null, inspection.probable_source_type
-    ? `Detected: ${humanize(inspection.probable_source_type)}`
-    : "Data type could not be detected"));
-  summary.appendChild(el("span", null, `${inspection.columns.length} columns`));
-  preview.appendChild(summary);
-  if (inspection.warnings.length) {
-    preview.appendChild(el("p", "upload-warning", inspection.warnings.join(" ")));
-  }
-  const columns = el("p", "upload-columns", `Columns: ${inspection.columns.join(", ")}`);
-  preview.appendChild(columns);
-}
-
-async function inspectDataUpload(event) {
-  event.preventDefault();
-  const file = document.getElementById("data-upload-file").files?.[0];
-  if (!file) throw new Error("Choose a CSV file");
-  if (!file.name.toLowerCase().endsWith(".csv")) throw new Error("Only CSV files are accepted");
-  if (file.size > 2_000_000) throw new Error("CSV must be smaller than 2 MB");
-  state.uploadCsvText = await file.text();
-  setUploadStatus("Inspecting headers and rows…", "loading");
-  const response = await api("/api/v1/data/uploads/inspect", {
-    method: "POST",
-    body: JSON.stringify(uploadPayload()),
-  });
-  state.uploadInspection = response.inspection;
-  if (!document.getElementById("data-upload-type").value && response.inspection.probable_source_type) {
-    document.getElementById("data-upload-type").value = response.inspection.probable_source_type;
-  }
-  renderUploadInspection(response.inspection);
-  document.getElementById("commit-data-upload").disabled = !state.uploadCommitEnabled;
-  setUploadStatus(
-    state.uploadCommitEnabled
-      ? "Inspection complete. Review the result, then import to Actual State."
-      : "Inspection complete. Backend import is disabled until BC_UPLOAD_TOKEN is configured.",
-    state.uploadCommitEnabled ? "success" : "warning",
-  );
-}
-
-async function commitDataUpload() {
-  if (!state.uploadInspection) throw new Error("Inspect the CSV before importing it");
-  const token = document.getElementById("data-upload-token").value;
-  if (!token) throw new Error("Enter the upload authorization token");
-  setUploadStatus("Validating all rows and creating a new snapshot…", "loading");
-  const response = await api("/api/v1/data/uploads/commit", {
-    method: "POST",
-    headers: { "X-Upload-Token": token },
-    body: JSON.stringify(uploadPayload()),
-  });
-  const result = response.result;
-  if (!result.validation.valid) {
-    const firstIssue = result.validation.issues?.[0];
-    setUploadStatus(`Import rejected: ${firstIssue?.message || "validation failed"}`, "error");
-    return;
-  }
-  setUploadStatus(
-    result.duplicate
-      ? "This exact file was already imported; no duplicate rows were added."
-      : `${result.row_count} rows imported. Dashboards now use the new snapshot.`,
-    "success",
-  );
-  document.getElementById("commit-data-upload").disabled = true;
-  await Promise.all([loadReference(), loadBusinessModules(), loadCrm()]);
-}
-
-async function openDataUpload() {
-  const dialog = document.getElementById("data-upload-dialog");
-  dialog.showModal();
-  try {
-    const status = await api("/api/v1/data/uploads/status");
-    state.uploadCommitEnabled = status.commit_enabled;
-    setUploadStatus(
-      status.commit_enabled
-        ? "Choose a canonical CSV file to inspect."
-        : "Preview is available. Import requires BC_UPLOAD_TOKEN on the backend.",
-      status.commit_enabled ? "" : "warning",
-    );
-  } catch (error) {
-    setUploadStatus(`Upload service unavailable: ${error.message}`, "error");
-  }
 }
 
 function initFunctionNavigation() {
@@ -1535,47 +2252,88 @@ function init() {
     .getElementById("scrub")
     .addEventListener("input", (e) => applyPlaybackFrame(Number(e.target.value)));
   document.getElementById("chat-form").addEventListener("submit", (event) =>
-    runAction("OpenClaw is analysing…", () => sendChat(event))
+    runAction("AI Assistant is analysing…", () => sendChat(event))
   );
   document.getElementById("chat-input").addEventListener("keydown", handleAssistantComposerKeydown);
   document.querySelectorAll("[data-assistant-prompt]").forEach((button) =>
     button.addEventListener("click", () => fillAssistantPrompt(button.dataset.assistantPrompt))
   );
-  document.getElementById("crm-proposal-form").addEventListener("submit", (event) =>
-    runAction("Submitting a review-only proposal…", () => submitCrmProposal(event))
+  document.getElementById("export-table-csv").addEventListener("click", exportActiveTableCsv);
+  document.getElementById("dataset-reset-btn").addEventListener("click", () =>
+    runAction("Loading dataset…", resetDemoDataset)
   );
-  document.getElementById("inventory-candidate-form").addEventListener("submit", loadInventoryCandidates);
-  document.getElementById("inventory-strategy-form").addEventListener("submit", runInventoryStrategyComparison);
-  ["inventory-horizon-days", "inventory-effective-day", "inventory-random-seed"].forEach((id) =>
-    document.getElementById(id).addEventListener("input", markInventoryStrategyStale)
+  document.getElementById("toggle-upload-guide").addEventListener("click", () => {
+    const p = document.getElementById("upload-guide-panel");
+    p.hidden = !p.hidden;
+  });
+  document.getElementById("open-custom-table-btn").addEventListener("click", () => {
+    document.getElementById("custom-table-form").reset();
+    document.getElementById("custom-table-status").textContent = "Choose any CSV with a header row.";
+    document.getElementById("custom-table-dialog").showModal();
+  });
+  document.getElementById("close-custom-table").addEventListener("click", () =>
+    document.getElementById("custom-table-dialog").close()
   );
-  document.getElementById("open-data-upload").addEventListener("click", openDataUpload);
-  document.getElementById("close-data-upload").addEventListener("click", () =>
-    document.getElementById("data-upload-dialog").close()
+  document.getElementById("custom-table-form").addEventListener("submit", (event) =>
+    runAction("Uploading custom table…", () => submitCustomTable(event))
   );
-  document.getElementById("data-upload-form").addEventListener("submit", (event) =>
-    runAction("Inspecting upload…", () => inspectDataUpload(event))
+  document.getElementById("add-table-row-btn").addEventListener("click", () => {
+    const tbl = state.dataTables.find((t) => t.id === state.activeTableId);
+    if (tbl) openRowEditor(tbl, null);
+  });
+  document.getElementById("replace-table-csv-btn").addEventListener("click", openReplaceTableDialog);
+  document.getElementById("close-replace-table").addEventListener("click", () =>
+    document.getElementById("replace-table-dialog").close()
   );
-  document.getElementById("commit-data-upload").addEventListener("click", () =>
-    runAction("Importing validated data…", commitDataUpload)
+  document.getElementById("replace-table-form").addEventListener("submit", (event) =>
+    runAction("Replacing table CSV…", () => submitReplaceTableCsv(event))
   );
-  document.getElementById("data-upload-file").addEventListener("change", () => {
-    state.uploadCsvText = null;
-    state.uploadInspection = null;
-    document.getElementById("commit-data-upload").disabled = true;
-    document.getElementById("data-upload-preview").hidden = true;
-    setUploadStatus("File selected. Inspect it before import.");
+  document.getElementById("download-table-template-btn").addEventListener("click", () => {
+    window.location.href = `/api/v1/data/tables/${encodeURIComponent(state.activeTableId)}/template`;
+  });
+  document.getElementById("delete-table-btn").addEventListener("click", () =>
+    runAction("Updating table…", confirmClearOrDeleteTable)
+  );
+  document.getElementById("close-row-editor").addEventListener("click", () =>
+    document.getElementById("row-editor-dialog").close()
+  );
+  document.getElementById("row-editor-form").addEventListener("submit", (event) =>
+    runAction("Saving row…", () => saveRowEditor(event))
+  );
+  document.querySelectorAll("[data-bi-view]").forEach((btn) =>
+    btn.addEventListener("click", () => setBiView(btn.dataset.biView))
+  );
+  document.getElementById("data-table-search").addEventListener("input", (e) => {
+    state.tableSearch = e.target.value;
+    state.tablePage = 1;
+    renderActiveDataTable();
+  });
+  document.getElementById("data-table-filter").addEventListener("change", (e) => {
+    state.tableFilter = e.target.value;
+    state.tablePage = 1;
+    renderActiveDataTable();
+  });
+  document.getElementById("data-table-page-size").addEventListener("change", (e) => {
+    state.tablePageSize = e.target.value;
+    state.tablePage = 1;
+    renderActiveDataTable();
+  });
+  document.getElementById("data-table-prev").addEventListener("click", () => {
+    state.tablePage = Math.max(1, state.tablePage - 1);
+    renderActiveDataTable();
+  });
+  document.getElementById("data-table-next").addEventListener("click", () => {
+    state.tablePage += 1;
+    renderActiveDataTable();
   });
 
   renderEventFields();
-  api("/api/assistant/status").then((runtime) => {
-    document.getElementById("assistant-badge").textContent = runtime.enabled ? "OpenClaw" : "not configured";
-  }).catch(() => {
-    document.getElementById("assistant-badge").textContent = "unavailable";
-  });
+  document.getElementById("assistant-verify-btn")?.addEventListener("click", () =>
+    refreshAssistantStatus(true)
+  );
+  refreshAssistantStatus(false);
   runAction("Loading Actual State and process configuration…", loadReference);
-  runAction("Loading connected business modules…", loadBusinessModules);
-  runAction("Loading CRM service-recovery state…", loadCrm);
+  runAction("Loading BI overview summary…", loadOverview);
 }
 
 document.addEventListener("DOMContentLoaded", init);

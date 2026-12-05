@@ -5,11 +5,11 @@ from typing import Any
 
 import pytest
 
-from enterprise_state.service import (
-    ActualStateService,
+from agent.tools.inventory import InventoryAgentTools
+from db.store import (
+    StateStore,
     commit_demo_files,
 )
-from tools.inventory import InventoryAgentTools
 
 ORDER = (
     "customers",
@@ -42,7 +42,7 @@ def call_inventory(
     return response.data
 
 def test_inventory_tools_from_actual_state_through_strategy(
-    service: ActualStateService,
+    service: StateStore,
     demo_path: Path,
 ) -> None:
     commit_demo_files(
@@ -151,12 +151,12 @@ def test_inventory_tools_from_actual_state_through_strategy(
     assert service.actual_state_hash() == actual_hash_before
 
 def test_reorder_candidates_with_replenished_stock(
-    service: ActualStateService,
+    service: StateStore,
 ) -> None:
     scenario_path = (
         Path(__file__).resolve().parents[2]
-        / "data"
-        / "load_data"
+        / "tests"
+        / "fixtures"
         / "inventory_replenishment_test"
     )
 
@@ -272,7 +272,7 @@ def test_reorder_candidates_with_replenished_stock(
     ),
 )
 def test_reorder_recommendations_with_different_data(
-    service: ActualStateService,
+    service: StateStore,
     scenario_name: str,
     expected_candidate_count: int,
     expected_total: str,
@@ -285,8 +285,8 @@ def test_reorder_recommendations_with_different_data(
 
     scenario_path = (
         repository_root
-        / "data"
-        / "load_data"
+        / "tests"
+        / "fixtures"
         / scenario_name
     )
 

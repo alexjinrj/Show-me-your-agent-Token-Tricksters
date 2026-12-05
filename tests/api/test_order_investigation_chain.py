@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from interfaces.runtime import build_runtime
+from api.runtime import build_runtime
 
 
 class InvestigationGateway:
@@ -81,11 +81,11 @@ def test_runtime_internal_then_external_audited_chain(
 
     monkeypatch.setenv("BC_ENABLE_WEB_SEARCH", "1" if search_enabled else "0")
     monkeypatch.setenv("TAVILY_API_KEY", "test-placeholder-never-sent")
-    monkeypatch.setattr("interfaces.runtime.TavilySearch", lambda key: FakeProvider())
+    monkeypatch.setattr("api.runtime.TavilySearch", lambda key: FakeProvider())
     context = client.app.state.context
     fingerprint = context.base_manifest().content_hash
-    runtime = build_runtime(context, use_gateway=False)
-    runtime.gateway = InvestigationGateway()
+    runtime = build_runtime(context, use_llm=False)
+    runtime.llm_client = InvestigationGateway()
     client.app.state.runtime = runtime
     response = client.post(
         "/api/assistant",
@@ -100,7 +100,7 @@ def test_runtime_internal_then_external_audited_chain(
         "search_public_events",
     ]
     if search_enabled:
-        assert runtime.gateway.peak in queries[0]
+        assert runtime.llm_client.peak in queries[0]
         assert "AW" not in queries[0] and "SO" not in queries[0]
         assert "Candidate explanation only" in run["reply"]
     else:

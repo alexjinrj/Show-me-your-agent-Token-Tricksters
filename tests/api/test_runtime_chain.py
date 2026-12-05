@@ -11,9 +11,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from agent_runtime.openclaw import GatewayError, OpenClawGateway
-from enterprise_state.models import SimulationResultRow, ToolCallAuditRow
-from interfaces.runtime import build_runtime
+from agent.core.llm import LLMError, OpenAIClient
+from api.runtime import build_runtime
+from db.models import SimulationResultRow, ToolCallAuditRow
 
 
 def tool_call(name: str, arguments: dict[str, Any], call_id: str = "call_1") -> dict[str, Any]:
@@ -53,7 +53,7 @@ def test_http_gateway_to_tools_to_persisted_evidence(client: TestClient) -> None
             assert self.headers["Authorization"] == "Bearer test-secret"
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             received.append(payload)
-            assert payload["model"] == "openclaw/business-coordinator"
+            assert payload["model"] == "gpt-4o-mini"
             assert {
                 "get_data_catalog",
                 "query_snapshot_records",
@@ -100,7 +100,10 @@ def test_http_gateway_to_tools_to_persisted_evidence(client: TestClient) -> None
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     runtime = client.app.state.runtime
-    runtime.gateway = OpenClawGateway(f"http://127.0.0.1:{server.server_port}", "test-secret")
+    runtime.llm_client = OpenAIClient(
+        base_url=f"http://127.0.0.1:{server.server_port}/v1",
+        api_key="test-secret",
+    )
     try:
         response = client.post("/api/assistant", json={"message": "看看销售和库存"})
     finally:
@@ -129,7 +132,7 @@ def test_http_gateway_to_tools_to_persisted_evidence(client: TestClient) -> None
 def test_inventory_simulation_results_are_retrievable(client: TestClient) -> None:
     runtime = client.app.state.runtime
     before = client.get("/api/snapshot").json()["manifest"]["content_hash"]
-    runtime.gateway = ScriptedGateway(
+    runtime.llm_client = ScriptedGateway(
         [
             tool_call(
                 "compare_inventory_replenishment_strategies",
@@ -174,7 +177,7 @@ def test_inventory_simulation_results_are_retrievable(client: TestClient) -> Non
 )
 def test_rejected_calls_are_audited(client: TestClient, name: str, args: dict[str, Any]) -> None:
     runtime = client.app.state.runtime
-    runtime.gateway = ScriptedGateway(
+    runtime.llm_client = ScriptedGateway(
         [
             tool_call(name, args),
             {"role": "assistant", "content": "缺少有效证据。"},
@@ -194,7 +197,7 @@ def test_memory_budgets_and_failures(client: TestClient) -> None:
             {"role": "assistant", "content": "second"},
         ]
     )
-    runtime.gateway = gateway
+    runtime.llm_client = gateway
     first = client.post("/api/assistant", json={"message": "hello"}).json()
     second = client.post(
         "/api/assistant",
@@ -206,7 +209,7 @@ def test_memory_budgets_and_failures(client: TestClient) -> None:
     assert second["conversation_id"] == first["conversation_id"]
     assert {"role": "assistant", "content": "first"} in gateway.requests[1]
     runtime.max_tool_calls = 0
-    runtime.gateway = ScriptedGateway(
+    runtime.llm_client = ScriptedGateway(
         [
             tool_call(
                 "get_actual_state_summary",
@@ -297,7 +300,7 @@ def test_sales_scenario_full_chain(client: TestClient) -> None:
                     return {"role": "assistant", "content": "已比较同一快照的两个模拟方案。"}
             return tool_call(name, args, f"scenario_{self.step}")
 
-    runtime.gateway = ScenarioGateway()
+    runtime.llm_client = ScenarioGateway()
     result = client.post("/api/assistant", json={"message": "比较增加仓库人员的方案"}).json()
     assert result["status"] == "completed", result
     assert len(result["evidence"]) == 6
@@ -311,9 +314,9 @@ def test_failed_gateway_persists_safe_error(client: TestClient) -> None:
         def complete(
             self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
         ) -> dict[str, Any]:
-            raise GatewayError("Gateway unavailable")
+            raise LLMError("Gateway unavailable")
 
-    client.app.state.runtime.gateway = FailedGateway()
+    client.app.state.runtime.llm_client = FailedGateway()
     result = client.post("/api/assistant", json={"message": "test"}).json()
     assert result["status"] == "failed"
     assert client.get(f"/api/assistant/runs/{result['agent_run_id']}").json() == result
@@ -321,8 +324,8 @@ def test_failed_gateway_persists_safe_error(client: TestClient) -> None:
 
 def test_gateway_configuration_and_error_sanitization() -> None:
     with pytest.raises(ValueError):
-        OpenClawGateway("http://public.example", "secret")
+        OpenAIClient(base_url="http://public.example", api_key="secret")
     with pytest.raises(ValueError):
-        OpenClawGateway("https://user:secret@public.example", "secret")
-    with pytest.raises(GatewayError, match="unavailable"):
-        OpenClawGateway("http://127.0.0.1:1", "secret").complete([], [])
+        OpenAIClient(base_url="https://user:secret@public.example", api_key="secret")
+    with pytest.raises(LLMError, match="unavailable"):
+        OpenAIClient(base_url="http://127.0.0.1:1/v1", api_key="secret").complete([], [])

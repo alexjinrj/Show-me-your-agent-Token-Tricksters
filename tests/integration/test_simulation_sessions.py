@@ -6,14 +6,14 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from core.simulation import warehouse_capacity_increase
-from enterprise_state.models import (
+from db.models import (
     AccountingImpactRow,
     BusinessEventRow,
     SimulationRunRow,
 )
-from enterprise_state.service import ActualStateService, commit_demo_files
-from tools.simulation.service import SimulationService
+from db.simulation_store import SimulationService
+from db.store import StateStore, commit_demo_files
+from domain.simulation import warehouse_capacity_increase
 
 ORDER = (
     "customers",
@@ -28,7 +28,7 @@ ORDER = (
 
 
 def test_ingestion_snapshot_fork_and_persisted_run_end_to_end(
-    service: ActualStateService, demo_path: Path
+    service: StateStore, demo_path: Path
 ) -> None:
     commit_demo_files(service, ((kind, demo_path / f"{kind}.csv") for kind in ORDER))
     actual_hash = service.actual_state_hash()
